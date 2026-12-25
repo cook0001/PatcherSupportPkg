@@ -31,10 +31,10 @@
 		<dict>
 			<key>cdhash</key>
 			<data>
-			Y7qcbVWeM7oL5tqHB8tk68VGR68=
+			IwCpRkwzOl4B2w4wdfbEixFNXnI=
 			</data>
 			<key>requirement</key>
-			<string>cdhash H"63ba9c6d559e33ba0be6da8707cb64ebc54647af"</string>
+			<string>cdhash H"2300a9464c333a5e01db0e3075f6c48b114d5e72"</string>
 		</dict>
 		<key>Resources/BronzeStatistics-analysis.js</key>
 		<dict>
@@ -81,19 +81,19 @@
 			<key>optional</key>
 			<true/>
 			<key>weight</key>
-			<real>1000</real>
+			<real>1000.0</real>
 		</dict>
 		<key>^Resources/.*\.lproj/locversion.plist$</key>
 		<dict>
 			<key>omit</key>
 			<true/>
 			<key>weight</key>
-			<real>1100</real>
+			<real>1100.0</real>
 		</dict>
 		<key>^Resources/Base\.lproj/</key>
 		<dict>
 			<key>weight</key>
-			<real>1010</real>
+			<real>1010.0</real>
 		</dict>
 		<key>^version.plist$</key>
 		<true/>
@@ -103,21 +103,21 @@
 		<key>.*\.dSYM($|/)</key>
 		<dict>
 			<key>weight</key>
-			<real>11</real>
+			<real>11.0</real>
 		</dict>
 		<key>^(.*/)?\.DS_Store$</key>
 		<dict>
 			<key>omit</key>
 			<true/>
 			<key>weight</key>
-			<real>2000</real>
+			<real>2000.0</real>
 		</dict>
 		<key>^(Frameworks|SharedFrameworks|PlugIns|Plug-ins|XPCServices|Helpers|MacOS|Library/(Automator|Spotlight|LoginItems))/</key>
 		<dict>
 			<key>nested</key>
 			<true/>
 			<key>weight</key>
-			<real>10</real>
+			<real>10.0</real>
 		</dict>
 		<key>^.*</key>
 		<true/>
@@ -126,55 +126,55 @@
 			<key>omit</key>
 			<true/>
 			<key>weight</key>
-			<real>20</real>
+			<real>20.0</real>
 		</dict>
 		<key>^PkgInfo$</key>
 		<dict>
 			<key>omit</key>
 			<true/>
 			<key>weight</key>
-			<real>20</real>
+			<real>20.0</real>
 		</dict>
 		<key>^Resources/</key>
 		<dict>
 			<key>weight</key>
-			<real>20</real>
+			<real>20.0</real>
 		</dict>
 		<key>^Resources/.*\.lproj/</key>
 		<dict>
 			<key>optional</key>
 			<true/>
 			<key>weight</key>
-			<real>1000</real>
+			<real>1000.0</real>
 		</dict>
 		<key>^Resources/.*\.lproj/locversion.plist$</key>
 		<dict>
 			<key>omit</key>
 			<true/>
 			<key>weight</key>
-			<real>1100</real>
+			<real>1100.0</real>
 		</dict>
 		<key>^Resources/Base\.lproj/</key>
 		<dict>
 			<key>weight</key>
-			<real>1010</real>
+			<real>1010.0</real>
 		</dict>
 		<key>^[^/]+$</key>
 		<dict>
 			<key>nested</key>
 			<true/>
 			<key>weight</key>
-			<real>10</real>
+			<real>10.0</real>
 		</dict>
 		<key>^embedded\.provisionprofile$</key>
 		<dict>
 			<key>weight</key>
-			<real>20</real>
+			<real>20.0</real>
 		</dict>
 		<key>^version\.plist$</key>
 		<dict>
 			<key>weight</key>
-			<real>20</real>
+			<real>20.0</real>
 		</dict>
 	</dict>
 </dict>

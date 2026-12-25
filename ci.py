@@ -5,13 +5,14 @@ Postprocess binaries on CI
 # TODO: We need a proper way to identify and sign bundles. Unfortunately Apple does not make this easy.
 
 import plistlib
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 # Configurable options
 
-IDENTITY = "OpenCore Legacy Patcher Software Signing"
+IDENTITY = "PatchCraft Software Signing"
 TARGET_DIR = Path("Universal-Binaries")
 UNUSED = [
     # Mojave and Catalina non-Metal Patches
@@ -57,6 +58,12 @@ UNUSED = [
 ]
 BUNDLED_3802_SERVICES = {"13.7.8-3802", "14.8.9-3802", "15.8.2-3802", "26.7.2-3802"}
 BUNDLED_DRIVERS = {
+    "11.7.9":                 {"Photo Booth.app"},
+    "12.5-25": {
+        "AMDRadeonX5000MTLDriver.bundle", "AMDRadeonX5000GLDriver.bundle",
+        "AMDRadeonX6000MTLDriver.bundle", "AMDRadeonX6000GLDriver.bundle",
+    },
+    "12.5-GCN-25":            {"AMDShared.bundle"},
     "12.7.6-GCN":             {"AMDRadeonVADriver.bundle", "AMDRadeonVADriver2.bundle"},
     "12.7.6": {
         "AMDRadeonX4000GLDriver.bundle", "AMDRadeonVADriver.bundle", "AMDRadeonVADriver2.bundle",
@@ -206,10 +213,14 @@ def signing_sanity_checks(file: Path) -> tuple[bool, bool]:  # (valid, needs_sig
         print()
         return False, False
 
-    if "Authority=Dortania Root CA" in binary_details:
-        # We have pushed a signed binary already to the repo.
-        # This means that CI signing cannot handle this binary. Do not resign, use as is.
+    if "Authority=PatchCraft Root CA" in binary_details:
+        # Already signed by PatchCraft Root CA in the repo.
         return True, False
+
+    if "Authority=Dortania Root CA" in binary_details:
+        # Re-sign upstream Dortania-signed binaries under PatchCraft Root CA so
+        # Universal-Binaries.dmg carries a single unified trust anchor.
+        return True, True
 
     if "Authority=Apple Root CA" in binary_details:
         # File is signed by Apple, and we have already checked that it is valid
@@ -225,6 +236,36 @@ def signing_sanity_checks(file: Path) -> tuple[bool, bool]:  # (valid, needs_sig
     return True, True
 
 
+_RESOLVED_IDENTITY: str | None = None
+
+
+def resolve_signing_identity(identity_name: str = IDENTITY) -> str:
+    """
+    Resolve a signing identity's 40-hex SHA-1 fingerprint via security
+    find-identity so private self-signed CAs sign cleanly without modifying
+    System Trust Settings on CI runners.
+    """
+    global _RESOLVED_IDENTITY
+    if _RESOLVED_IDENTITY is not None:
+        return _RESOLVED_IDENTITY
+
+    result = subprocess.run(
+        ["/usr/bin/security", "find-identity", "-p", "codesigning"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    pattern = re.compile(r"^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+\"([^\"]+)\"")
+    for line in result.stdout.splitlines():
+        m = pattern.match(line)
+        if m and m.group(2) == identity_name:
+            _RESOLVED_IDENTITY = m.group(1)
+            print(f"Resolved signing identity {identity_name!r} -> {_RESOLVED_IDENTITY}")
+            return _RESOLVED_IDENTITY
+
+    raise RuntimeError(f"Signing identity {identity_name!r} not found in keychain:\n{result.stdout}")
+
+
 def sign_macho(file: Path):
     """
     Sign a macho
@@ -235,7 +276,15 @@ def sign_macho(file: Path):
     metadata = "entitlements"
     if file == TARGET_DIR / "LegacyWiFi/Library/PrivilegedHelperTools/legacycoexd":
         metadata += ",identifier"
-    subprocess.check_output(["codesign", "-f", "-s", IDENTITY, f"--preserve-metadata={metadata}", "--generate-entitlement-der", file])
+    elif file == TARGET_DIR / "11.7.9/System/Applications/Photo Booth.app":
+        metadata += ",identifier,flags"
+    subprocess.check_output([
+        "codesign", "-f", "-s", resolve_signing_identity(),
+        "--timestamp=none",
+        f"--preserve-metadata={metadata}",
+        "--generate-entitlement-der",
+        file,
+    ])
 
 
 if __name__ == "__main__":

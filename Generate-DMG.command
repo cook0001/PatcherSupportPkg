@@ -5,6 +5,7 @@ Note password encryption required to pass Apple's notarization.
 """
 
 import os
+import re
 import argparse
 import subprocess
 import tempfile
@@ -19,7 +20,7 @@ DMG_VOLNAME:      str = "OpenCore Patcher Resources (Root Patching)"
 DMG_SIZE:         str = "4096"
 DMG_FORMAT:       str = "UDRO"
 DMG_PASSPHRASE:   str = "password"
-SIGNING_IDENTITY: str = "OpenCore Legacy Patcher Software Signing"
+SIGNING_IDENTITY: str = "PatchCraft Software Signing"
 
 
 class GenerateDiskImage:
@@ -122,10 +123,25 @@ class GenerateDiskImage:
             os.replace(output, image)
 
 
+    def _resolve_signing_identity(self) -> str:
+        result = subprocess.run(
+            ["/usr/bin/security", "find-identity", "-p", "codesigning"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        pattern = re.compile(r"^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+\"([^\"]+)\"")
+        for line in result.stdout.splitlines():
+            m = pattern.match(line)
+            if m and m.group(2) == SIGNING_IDENTITY:
+                return m.group(1)
+        return SIGNING_IDENTITY
+
     def _sign_dmg(self) -> None:
         print("  - Signing DMG")
+        identity = self._resolve_signing_identity()
         result = subprocess.run([
-            "/usr/bin/codesign", "-s", SIGNING_IDENTITY, DMG_NAME
+            "/usr/bin/codesign", "-s", identity, "--timestamp=none", DMG_NAME
         ], capture_output=True)
         if result.returncode != 0:
             print("    - Failed to sign DMG")
