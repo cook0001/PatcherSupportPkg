@@ -1,0 +1,26 @@
+PatcherSupportPkg (PatchCraft Fork)
+Fork modifications Copyright (c) 2026 Daniel Cook (cook0001). All Rights Reserved.
+Official Fork Repository: https://github.com/cook0001/PatcherSupportPkg
+Upstream Repository: https://github.com/dortania/PatcherSupportPkg
+
+UPSTREAM ATTRIBUTION & LICENSING
+This repository is an independent fork of dortania/PatcherSupportPkg.
+Upstream binary payloads and build scripts remain copyright their respective
+authors (including Apple Inc., ASentientBot, dosdude1, Khronokernel, Dhinak G,
+Mykola Grymalyuk, and PatcherSupportPkg contributors; all rights reserved to
+respective authors). Original fork additions authored by Daniel Cook (cook0001)
+(including GCN31001Compat.dylib) are licensed under the BSD 3-Clause License
+(see LICENSE.txt).
+
+COPYRIGHT MANAGEMENT INFORMATION NOTICE (17 U.S.C. § 1202)
+All copyright notices, SPDX-License-Identifier headers, author identifiers, and
+licensing metadata in source files, binaries, and documentation constitute
+Copyright Management Information protected under 17 U.S.C. § 1202. Intentional
+removal or alteration without authorization is prohibited by federal law.
+
+TRADEMARKS & NON-AFFILIATION
+This repository grants no trademark rights in "PatchCraft", domains
+(*.patchcraft.dev), code-signing identities ("PatchCraft Software Signing" /
+"PatchCraft Root CA"), or Apple, Dortania, or Acidanthera trademarks. This fork
+is independent and not affiliated with or endorsed by Apple Inc., Dortania, or
+Acidanthera. See TRADEMARKS.md.

@@ -2,6 +2,12 @@ name: CI - Upload Binaries
 
 on:
   push:
+    paths-ignore:
+      - 'LICENSE.txt'
+      - 'NOTICE'
+      - 'TRADEMARKS.md'
+      - 'README.md'
+      - '.github/workflows/license-compliance.yml'
   workflow_dispatch:
   release:
     types: [published]
