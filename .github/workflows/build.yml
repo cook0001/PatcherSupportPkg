@@ -7,6 +7,7 @@ on:
       - 'NOTICE'
       - 'TRADEMARKS.md'
       - 'README.md'
+      - 'src/**'
       - '.github/workflows/license-compliance.yml'
   workflow_dispatch:
   release:

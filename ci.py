@@ -59,6 +59,7 @@ UNUSED = [
 BUNDLED_3802_SERVICES = {"13.7.8-3802", "14.8.9-3802", "15.8.2-3802", "26.7.2-3802"}
 BUNDLED_DRIVERS = {
     "11.7.9":                 {"Photo Booth.app"},
+    "11.7.10":                {"AppleIntelGraphicsShared.bundle"},
     "12.5-25": {
         "AMDRadeonX5000MTLDriver.bundle", "AMDRadeonX5000GLDriver.bundle",
         "AMDRadeonX6000MTLDriver.bundle", "AMDRadeonX6000GLDriver.bundle",
@@ -68,6 +69,7 @@ BUNDLED_DRIVERS = {
     "12.7.6": {
         "AMDRadeonX4000GLDriver.bundle", "AMDRadeonVADriver.bundle", "AMDRadeonVADriver2.bundle",
         "AppleIntelBDWGraphicsGLDriver.bundle", "AppleIntelBDWGraphicsVADriver.bundle", "AppleIntelBDWGraphicsVAME.bundle",
+        "AppleIntelGraphicsShared.bundle",
     },
     "12.7.6-31001":           {"AppleIntelBDWGraphicsMTLDriver.bundle"},
     "12.7.6-31001-24":        {"AppleIntelBDWGraphicsMTLDriver.bundle"},

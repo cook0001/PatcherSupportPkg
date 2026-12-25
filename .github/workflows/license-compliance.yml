@@ -100,10 +100,15 @@ jobs:
           )
 
           tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          src_exts = (".c", ".cpp", ".cc", ".h", ".hpp", ".m", ".mm", ".py", ".sh")
           for rel in tracked:
               low = rel.lower()
               if low.endswith(".key.pem") or low.endswith(".p12") or low.endswith("p12-password.txt"):
                   problems.append(("secret-material", rel, "private key or PKCS#12 file must not be tracked"))
+              if rel.startswith("src/") and (low.endswith(src_exts) or Path(rel).name == "Makefile"):
+                  head = "\n".join((root / rel).read_text(encoding="utf-8").splitlines()[:10])
+                  if "SPDX-License-Identifier: BSD-3-Clause" not in head or "Daniel Cook (cook0001)" not in head:
+                      problems.append(("spdx-header-missing", rel, "missing BSD-3-Clause SPDX/copyright header"))
 
           if problems:
               for rule, p, msg in problems:
