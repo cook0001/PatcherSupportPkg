@@ -2,6 +2,7 @@ name: CI - Upload Binaries
 
 on:
   push:
+    branches: [master]
     paths-ignore:
       - 'LICENSE.txt'
       - 'NOTICE'
@@ -10,8 +11,17 @@ on:
       - 'src/**'
       - '.github/workflows/license-compliance.yml'
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional existing release tag to upload signed artifacts to (e.g. 0.0.3)'
+        required: false
+        type: string
+        default: ''
   release:
     types: [published]
+
+permissions:
+  contents: read
 
 concurrency:
     cancel-in-progress: true
@@ -21,6 +31,8 @@ jobs:
   build_mojave:
     name: Zip and Upload Binaries
     runs-on: macos-15
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: apple-actions/import-codesign-certs@8f3fb608891dd2244cdab3d69cd68c0d37a7fe93
@@ -49,8 +61,8 @@ jobs:
           mkdir deploy
           mv *.dmg sha256sum.txt deploy/
       - name: Upload to Release
-        if: github.event_name == 'release'
-        uses: svenstaro/upload-release-action@1beeb572c19a9242f4361f4cee78f8e0d9aec5df
-        with:
-          file: deploy/*
-          file_glob: true
+        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
+        run: gh release upload "$RELEASE_TAG" deploy/* --repo "$GITHUB_REPOSITORY" --clobber
