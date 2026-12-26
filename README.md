@@ -12,8 +12,8 @@ Binary payload repository used by [cook0001/OpenCore-Legacy-Patcher](https://git
 ## Fork Differences
 
 - Release artifacts (`Universal-Binaries.dmg`) are signed under the `PatchCraft Software Signing` (`PatchCraft Root CA`) chain for use with [CoreTrustAnchor.kext](https://github.com/cook0001/LegacyMacKexts/tree/main/kexts/CoreTrustAnchor) and `PatchCraftAnchor.kext` with AMFI and Library Validation enabled.
-- Includes pre-patched, signed GPU fixes in `Universal-Binaries/` (Tahoe AMD GCN `GCN31001Compat.dylib`, Broadwell `libigc.dylib`, Haswell/Ivy Bridge `libIGIL-Metal.dylib`, Tahoe Vega/Navi driver selectors, and Vega IOSurface kext offset fix).
-- Version-controls the clean-room source and hardware verification tests for `GCN31001Compat.dylib` under [`src/GCN31001Compat/`](src/GCN31001Compat/).
+- Includes pre-patched, signed GPU fixes in `Universal-Binaries/` (Tahoe AMD GCN `GCN31001Compat.dylib`, Broadwell `libigc.dylib`, Haswell/Ivy Bridge `libIGIL-Metal.dylib`, Tahoe Vega/Navi driver selectors, Vega IOSurface kext offset fix, and `libAngleMetalCompat.dylib` weakly linked into active `MTLGPUFamilyMac1` Metal drivers for browser ANGLE Metal support).
+- Version-controls the clean-room source and hardware verification tests for `GCN31001Compat.dylib` under [`src/GCN31001Compat/`](src/GCN31001Compat/). Source for `libAngleMetalCompat.dylib` is maintained in [cook0001/LegacyMacKexts](https://github.com/cook0001/LegacyMacKexts/tree/main/kexts/AngleMetalFixup).
 
 ## Licensing & Notices
 

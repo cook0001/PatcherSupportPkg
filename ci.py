@@ -276,7 +276,10 @@ def sign_macho(file: Path):
     print(f"Signing: {file}")
     # driver side requires daemon identifier to be preserved
     metadata = "entitlements"
-    if file == TARGET_DIR / "LegacyWiFi/Library/PrivilegedHelperTools/legacycoexd":
+    if file in (
+        TARGET_DIR / "LegacyWiFi/Library/PrivilegedHelperTools/legacycoexd",
+        TARGET_DIR / "AngleMetalCompat/System/Library/PrivateFrameworks/libAngleMetalCompat.dylib",
+    ):
         metadata += ",identifier"
     elif file == TARGET_DIR / "11.7.9/System/Applications/Photo Booth.app":
         metadata += ",identifier,flags"

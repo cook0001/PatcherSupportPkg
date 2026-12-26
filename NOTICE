@@ -9,7 +9,7 @@ Upstream binary payloads and build scripts remain copyright their respective
 authors (including Apple Inc., ASentientBot, dosdude1, Khronokernel, Dhinak G,
 Mykola Grymalyuk, and PatcherSupportPkg contributors; all rights reserved to
 respective authors). Original fork additions authored by Daniel Cook (cook0001)
-(including GCN31001Compat.dylib) are licensed under the BSD 3-Clause License
+(including GCN31001Compat.dylib and libAngleMetalCompat.dylib) are licensed under the BSD 3-Clause License
 (see LICENSE.txt).
 
 COPYRIGHT MANAGEMENT INFORMATION NOTICE (17 U.S.C. § 1202)
