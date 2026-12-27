@@ -28,12 +28,16 @@ concurrency:
     group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
 
 jobs:
-  build_mojave:
-    name: Zip and Upload Binaries
+  build_mojave_arm64:
+    name: Zip and Upload Binaries (arm64)
     runs-on: macos-15
-    permissions:
+    continue-on-error: true
+    permissions: &build-permissions
       contents: write
-    steps:
+    outputs: &build-outputs
+      ran: ${{ steps.ran.outputs.ran }}
+      passed: ${{ steps.passed.outputs.passed }}
+    steps: &build-steps
       - uses: actions/checkout@v4
       - uses: apple-actions/import-codesign-certs@8f3fb608891dd2244cdab3d69cd68c0d37a7fe93
         with:
@@ -66,3 +70,33 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
         run: gh release upload "$RELEASE_TAG" deploy/* --repo "$GITHUB_REPOSITORY" --clobber
+      - name: Mark as passed
+        id: passed
+        run: echo "passed=true" >> "$GITHUB_OUTPUT"
+      - name: Mark as run
+        id: ran
+        if: always()
+        run: echo "ran=true" >> "$GITHUB_OUTPUT"
+
+  build_mojave_intel:
+    name: Zip and Upload Binaries (Intel fallback)
+    needs: build_mojave_arm64
+    if: "!cancelled() && needs.build_mojave_arm64.result != 'skipped' && needs.build_mojave_arm64.outputs.ran != 'true'"
+    runs-on: macos-15-intel
+    permissions: *build-permissions
+    outputs: *build-outputs
+    steps: *build-steps
+
+  build_mojave:
+    name: Zip and Upload Binaries
+    needs: [build_mojave_arm64, build_mojave_intel]
+    if: "!cancelled() && needs.build_mojave_arm64.result != 'skipped'"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Verify macOS build passed
+        if: needs.build_mojave_arm64.outputs.passed != 'true' && needs.build_mojave_intel.outputs.passed != 'true'
+        run: |
+          echo "::error::macOS build failed or could not acquire a hosted runner"
+          exit 1
