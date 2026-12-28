@@ -38,7 +38,7 @@ jobs:
       ran: ${{ steps.ran.outputs.ran }}
       passed: ${{ steps.passed.outputs.passed }}
     steps: &build-steps
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: apple-actions/import-codesign-certs@8f3fb608891dd2244cdab3d69cd68c0d37a7fe93
         with:
           p12-file-base64: ${{ secrets.CERTIFICATES_P12 }}
@@ -52,18 +52,18 @@ jobs:
       - name: Generate Checksums
         run: shasum -a 256 Universal-Binaries.dmg > sha256sum.txt
       - name: Upload Universal Binaries to Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Universal Binaries
           path: Universal-Binaries.dmg
       - name: Upload Checksums to Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sha256sum.txt
           path: sha256sum.txt
       - run: |
           mkdir deploy
-          mv *.dmg sha256sum.txt deploy/
+          mv -- *.dmg sha256sum.txt deploy/
       - name: Upload to Release
         if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
         env:
