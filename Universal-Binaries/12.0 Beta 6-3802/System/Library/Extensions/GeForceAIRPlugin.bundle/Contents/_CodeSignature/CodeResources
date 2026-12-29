@@ -24,6 +24,15 @@
 			<key>requirement</key>
 			<string>cdhash H"6e0b6ddaff8426468a5f189ff67a325138072787"</string>
 		</dict>
+		<key>MacOS/GeForceAIRPlugin_upstream.dylib</key>
+		<dict>
+			<key>cdhash</key>
+			<data>
+			sa9hlg9h1AJhHP2tedXjFeF0A7c=
+			</data>
+			<key>requirement</key>
+			<string>cdhash H"b1af61960f61d402611cfdad79d5e315e17403b7"</string>
+		</dict>
 		<key>Resources/metal_runtime.metallib</key>
 		<dict>
 			<key>hash2</key>
