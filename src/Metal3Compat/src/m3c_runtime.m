@@ -106,6 +106,7 @@ static SEL g_orig_new_io_file = NULL;
 static SEL g_orig_new_io_file_comp = NULL;
 static SEL g_orig_new_io_handle = NULL;
 static SEL g_orig_new_io_handle_comp = NULL;
+static SEL g_orig_new_icb = NULL;
 static SEL g_orig_mfx_supports = NULL;
 static SEL g_orig_mfx_new_scaler = NULL;
 
@@ -562,6 +563,40 @@ static NS_RETURNS_RETAINED id<MTLIOFileHandle> m3c_new_io_handle_comp(id self, S
 }
 
 // ============================================================================
+// Defensive Indirect Command Buffer (ICB) guard for promoted Mac1 devices
+// ============================================================================
+
+static NS_RETURNS_RETAINED id<MTLIndirectCommandBuffer> m3c_new_icb(
+	id self,
+	SEL _cmd,
+	MTLIndirectCommandBufferDescriptor *desc,
+	NSUInteger maxCount,
+	MTLResourceOptions options
+) {
+	(void)_cmd;
+	if (!g_orig_new_icb || ![self respondsToSelector:g_orig_new_icb]) return nil;
+	typedef NS_RETURNS_RETAINED id (*Fn)(id, SEL, id, NSUInteger, MTLResourceOptions);
+	const M3CDeviceKind kind = m3c_classify_device_class(object_getClassName(self));
+	if (kind == M3C_DEVICE_KEPLER || kind == M3C_DEVICE_INTEL_MAC1) {
+		// MTLIOAccelDevice forwards newIndirectCommandBufferWithDescriptor:maxCommandCount:options:
+		// to internal selector newIndirectCommandBufferWithDescriptor:maxCount:options:, which
+		// legacy 3802 Mac1 drivers (e.g., NVMTLDevice) do not implement. Guard against throwing
+		// NSInvalidArgumentException when callers probe ICB after Mac2 promotion.
+		SEL internalSel = sel_registerName("newIndirectCommandBufferWithDescriptor:maxCount:options:");
+		if (![self respondsToSelector:internalSel]) {
+			return nil;
+		}
+		@try {
+			return ((Fn)objc_msgSend)(self, g_orig_new_icb, desc, maxCount, options);
+		} @catch (NSException *ex) {
+			(void)ex;
+			return nil;
+		}
+	}
+	return ((Fn)objc_msgSend)(self, g_orig_new_icb, desc, maxCount, options);
+}
+
+// ============================================================================
 // MetalFX Spatial Scaler fallback hooks
 // ============================================================================
 
@@ -728,6 +763,7 @@ bool m3c_install_with_config(const M3CConfig *cfg) {
 	if (!g_orig_new_io_file_comp)    g_orig_new_io_file_comp    = sel_registerName("_m3c_orig_newIOFileHandleWithURL:compressionMethod:error:");
 	if (!g_orig_new_io_handle)       g_orig_new_io_handle       = sel_registerName("_m3c_orig_newIOHandleWithURL:error:");
 	if (!g_orig_new_io_handle_comp)  g_orig_new_io_handle_comp  = sel_registerName("_m3c_orig_newIOHandleWithURL:compressionMethod:error:");
+	if (!g_orig_new_icb)             g_orig_new_icb             = sel_registerName("_m3c_orig_newIndirectCommandBufferWithDescriptor:maxCommandCount:options:");
 	if (!g_orig_mfx_supports)        g_orig_mfx_supports        = sel_registerName("_m3c_orig_supportsDevice:");
 	if (!g_orig_mfx_new_scaler)      g_orig_mfx_new_scaler      = sel_registerName("_m3c_orig_newSpatialScalerWithDevice:");
 
@@ -745,6 +781,7 @@ bool m3c_install_with_config(const M3CConfig *cfg) {
 		(void)swizzle_method(ioDev, @selector(newIOFileHandleWithURL:compressionMethod:error:), g_orig_new_io_file_comp, (IMP)m3c_new_io_file_comp, "@@:@q^@");
 		(void)swizzle_method(ioDev, sel_registerName("newIOHandleWithURL:error:"), g_orig_new_io_handle, (IMP)m3c_new_io_handle, "@@:@^@");
 		(void)swizzle_method(ioDev, sel_registerName("newIOHandleWithURL:compressionMethod:error:"), g_orig_new_io_handle_comp, (IMP)m3c_new_io_handle_comp, "@@:@q^@");
+		(void)swizzle_method(ioDev, @selector(newIndirectCommandBufferWithDescriptor:maxCommandCount:options:), g_orig_new_icb, (IMP)m3c_new_icb, "@@:@QQ");
 
 		install_compile_options_backfills();
 		hook_late_classes_locked();

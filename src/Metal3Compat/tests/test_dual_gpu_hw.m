@@ -29,13 +29,22 @@ static double now_ms(void) {
 }
 
 static void check_family_and_featureset(id<MTLDevice> dev) {
-	printf("  [1. Family & FeatureSet Promotion]\n");
+	printf("  [1. Family & FeatureSet Promotion + Safe ICB Guard]\n");
 	BOOL mac1 = [dev supportsFamily:MTLGPUFamilyMac1];
 	BOOL mac2 = [dev supportsFamily:MTLGPUFamilyMac2];
 	BOOL m3   = [dev supportsFamily:MTLGPUFamilyMetal3];
 	BOOL fs2  = [dev supportsFeatureSet:MTLFeatureSet_macOS_GPUFamily2_v1];
 	printf("    Mac1=%d Mac2=%d Metal3=%d FeatureSet_Mac2_v1=%d\n", mac1, mac2, m3, fs2);
 	assert(mac1 && mac2 && m3 && fs2);
+
+	// Verify promoted Mac1 devices (especially Kepler NVMTLDevice) cleanly return nil
+	// rather than throwing NSInvalidArgumentException when a caller probes ICB.
+	MTLIndirectCommandBufferDescriptor *icbDesc = [MTLIndirectCommandBufferDescriptor new];
+	icbDesc.commandTypes = MTLIndirectCommandTypeDraw;
+	icbDesc.inheritBuffers = NO;
+	icbDesc.inheritPipelineState = YES;
+	id<MTLIndirectCommandBuffer> icb = [dev newIndirectCommandBufferWithDescriptor:icbDesc maxCommandCount:16 options:0];
+	printf("    ICB probe returned %s without exception [PASS]\n", icb ? "valid ICB" : "nil (guarded)");
 }
 
 static void check_msl3_atomic_float_and_bfloat(id<MTLDevice> dev) {
