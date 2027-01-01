@@ -29,6 +29,7 @@ concurrency:
 jobs:
   build_mojave_arm64:
     name: Zip and Upload Binaries (arm64)
+    if: github.event_name != 'release' || !startsWith(github.ref_name, 'Metal3Compat-')
     runs-on: macos-15
     continue-on-error: true
     permissions: &build-permissions
