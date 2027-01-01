@@ -70,6 +70,11 @@ $(DYLIB): $(BUILD_DIR)/m3c_policy.o $(BUILD_DIR)/m3c_shader.o $(BUILD_DIR)/m3c_i
 test: $(DYLIB)
 	$(CC) $(SANITIZE_FLAGS) -std=c11 src/m3c_policy.c src/m3c_shader.c tests/test_unit.c -o $(BUILD_DIR)/test_unit
 	$(BUILD_DIR)/test_unit
+	$(CC) $(SANITIZE_FLAGS) -fno-objc-arc -Wno-deprecated-declarations \
+		tests/test_runtime.m $(DYLIB) -Wl,-rpath,@executable_path \
+		-framework Foundation -framework Metal -framework MetalFX -lcompression -lobjc \
+		-o $(BUILD_DIR)/test_runtime
+	$(BUILD_DIR)/test_runtime
 
 test-hw: $(DYLIB)
 	$(CC) -arch x86_64 -isysroot "$(SDKROOT)" -mmacosx-version-min=14.0 -O2 -fobjc-arc \
