@@ -104,16 +104,22 @@ class GenerateInternalDiffDiskImage:
         """
         Return the encryption password for the DMG
         """
-        password_file = Path(ENCRYPTION_FILE).expanduser()
-        if not password_file.exists() or not password_file.is_file():
+        if not ENCRYPTION_FILE:
             return "password"
-        return password_file.read_text().strip()
+
+        # Never fall back to the public default if a private password was configured
+        password = Path(ENCRYPTION_FILE).expanduser().read_text().strip()
+        if not password:
+            raise ValueError(f"Encryption password file is empty: {ENCRYPTION_FILE}")
+        return password
 
 
     def _generate_dmg(self, files: list) -> None:
         """
         Copy files to the workspace and generate the DMG
         """
+        password = self._fetch_encryption_password()
+
         print("  - Copying files")
         for file in files:
             print(f"    - {file}")
@@ -131,17 +137,21 @@ class GenerateInternalDiffDiskImage:
             "-fs", "HFS+",
             "-ov",
             "-format", "UDRO"
-        ], capture_output=True, text=True)
+        ], check=True)
         print("  - Converting to encrypted DMG")
-        subprocess.run(
-            ["/usr/bin/hdiutil", "convert",
-             "-format", "ULMO", "tmp.dmg",
-             "-o", OVERLAY_DMG,
-             "-passphrase", self._fetch_encryption_password(),
-             "-encryption",
-             "-ov"
-        ], capture_output=True, text=True)
-        subprocess.run(["/bin/rm", "tmp.dmg"])
+        # Pass the password over stdin: arguments are visible to every local user through ps
+        try:
+            subprocess.run(
+                ["/usr/bin/hdiutil", "convert",
+                 "-format", "ULMO", "tmp.dmg",
+                 "-o", OVERLAY_DMG,
+                 "-stdinpass",
+                 "-encryption",
+                 "-ov"
+            ], input=password, text=True, check=True)
+        finally:
+            # Unencrypted copy, must not be left behind
+            subprocess.run(["/bin/rm", "-f", "tmp.dmg"])
 
         if Path(OCLP_DIRECTORY).exists():
             print("  - Moving DMG")

@@ -113,8 +113,29 @@ static void test_shader_atomic_float_and_bfloat(void) {
 	free(rw2);
 }
 
+static void test_shader_unterminated_attributes(void) {
+	// Untrusted source full of unterminated "[[" must not take quadratic time.
+	static const char kAttr[] = "max_total_threads_per_threadgroup";
+	const size_t n = 512u * 1024u;
+	char *src = malloc(n + sizeof(kAttr));
+	assert(src != NULL);
+	memset(src, '[', n);
+	memcpy(src + n, kAttr, sizeof(kAttr));
+	size_t out_len = 0;
+	unsigned int applied = 0;
+	assert(m3c_rewrite_metal_shader_source(src, M3C_SHADER_REWRITE_STRIP_MAX_THREADS, &out_len, &applied) == NULL);
+	free(src);
+
+	// A source that is stripped completely must still return a terminated string.
+	char *empty = m3c_rewrite_metal_shader_source(
+		"[[max_total_threads_per_threadgroup(64)]]", M3C_SHADER_REWRITE_STRIP_MAX_THREADS, &out_len, &applied);
+	assert(empty != NULL && out_len == 0 && empty[0] == '\0');
+	free(empty);
+}
+
 int main(void) {
 	test_policy();
+	test_shader_unterminated_attributes();
 	test_shader_atomic_float_and_bfloat();
 	puts("test_unit passed.");
 	return 0;

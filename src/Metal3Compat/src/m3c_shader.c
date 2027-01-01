@@ -386,14 +386,19 @@ static bool is_max_threads_attr_item(const char *s, size_t start, size_t end) {
 	return p == end;
 }
 
+// Bounds the search for "]]": otherwise source made of unterminated "[[" scans to the
+// end of the file from every position (quadratic time). Real attributes are far shorter.
+#define M3C_MAX_ATTR_LEN 1024U
+
 static bool try_strip_max_threads_block(const char *s, size_t len, size_t idx, StrBuf *sb, size_t *out_next) {
+	const size_t scan_end = (len - idx > M3C_MAX_ATTR_LEN) ? idx + M3C_MAX_ATTR_LEN : len;
 	size_t p = idx + 2;
 	int paren_depth = 0;
 	size_t close_idx = SIZE_MAX;
-	while (p + 1 < len) {
-		if (s[p] == '/' && s[p + 1] == '/') { p = skip_line_comment(s, len, p); continue; }
-		if (s[p] == '/' && s[p + 1] == '*') { p = skip_block_comment(s, len, p); continue; }
-		if (s[p] == '"' || s[p] == '\'') { p = skip_quoted(s, len, p, s[p]); continue; }
+	while (p + 1 < scan_end) {
+		if (s[p] == '/' && s[p + 1] == '/') { p = skip_line_comment(s, scan_end, p); continue; }
+		if (s[p] == '/' && s[p + 1] == '*') { p = skip_block_comment(s, scan_end, p); continue; }
+		if (s[p] == '"' || s[p] == '\'') { p = skip_quoted(s, scan_end, p, s[p]); continue; }
 		if (s[p] == '(') { ++paren_depth; ++p; continue; }
 		if (s[p] == ')') { if (paren_depth > 0) --paren_depth; ++p; continue; }
 		if (paren_depth == 0 && s[p] == ']' && s[p + 1] == ']') { close_idx = p; break; }
@@ -598,6 +603,7 @@ char *m3c_rewrite_metal_shader_source(
 	StrBuf out = { NULL, 0, 0, false };
 	if (!sb_reserve(&out, len + 2048))
 		return NULL;
+	out.data[0] = '\0'; // Stripping can leave nothing to append; stay NUL-terminated.
 
 	unsigned int applied = M3C_SHADER_REWRITE_NONE;
 	bool used_snorm = false, used_unorm = false, used_af = false, used_bf = false;
