@@ -22,13 +22,15 @@ static void test_policy(void) {
 	assert(m3c_is_system_framework_caller("") == true);
 	assert(m3c_is_system_framework_caller("/System/Library/Frameworks/Metal.framework/Versions/A/Metal") == true);
 	assert(m3c_is_system_framework_caller("/System/Library/Frameworks/QuartzCore.framework/QuartzCore") == true);
+	assert(m3c_is_system_framework_caller("/System/Cryptexes/OS/System/Library/Frameworks/WebKit.framework/WebKit") == true);
+	assert(m3c_is_system_framework_caller("/System/Volumes/Preboot/Cryptexes/OS/System/Library/Frameworks/WebKit.framework/WebKit") == true);
 	assert(m3c_is_system_framework_caller("/usr/lib/libobjc.A.dylib") == true);
 	assert(m3c_is_system_framework_caller("/custom/path/CoreImage") == true);
 	assert(m3c_is_system_framework_caller("/custom/path/WebGPU") == true);
 
 	// User app binaries and third-party dylibs are allowed.
 	assert(m3c_is_system_framework_caller("/Applications/Blender.app/Contents/MacOS/Blender") == false);
-	assert(m3c_is_system_framework_caller("/Users/danielc/test_dual_gpu_hw") == false);
+	assert(m3c_is_system_framework_caller("/Users/tester/test_dual_gpu_hw") == false);
 	assert(m3c_is_system_framework_caller("/Applications/Godot.app/Contents/Frameworks/libMoltenVK.dylib") == false);
 
 	// Allowlist CSV parsing.
@@ -76,10 +78,25 @@ static void test_shader_atomic_float_and_bfloat(void) {
 	assert(strstr(rw, "float my_bfloat = 1.0f;") != NULL);
 	assert(strstr(rw, "// atomic<float> bfloat comment should stay intact") != NULL);
 	assert(strstr(rw, "max_total_threads_per_threadgroup") == NULL);
+	assert(strstr(rw, "struct alignas(8) _m3c_bfloat3") != NULL);
+	assert(strstr(rw, "struct alignas(8) _m3c_bfloat4") != NULL);
+	assert(strstr(rw, "_m3c_bfloat() threadgroup = default;") != NULL);
+	assert(strstr(rw, "static inline") == NULL);
 
 	// Idempotent: re-running must return NULL.
 	assert(m3c_rewrite_metal_shader_source(rw, M3C_SHADER_REWRITE_ALL_INTEL_MAC1, &out_len, &applied) == NULL);
 	free(rw);
+
+	// Multi-attribute stripping preserves quoted commas in sibling attributes.
+	const char *quoted_attr =
+		"#include <metal_stdlib>\n"
+		"[[max_total_threads_per_threadgroup(64), user(\"a,b\")]]\n"
+		"kernel void k() {}\n";
+	char *rw_attr = m3c_rewrite_metal_shader_source(quoted_attr, M3C_SHADER_REWRITE_STRIP_MAX_THREADS, &out_len, &applied);
+	assert(rw_attr != NULL && applied == M3C_SHADER_REWRITE_STRIP_MAX_THREADS);
+	assert(strstr(rw_attr, "[[user(\"a,b\")]]") != NULL);
+	assert(strstr(rw_attr, "max_total_threads_per_threadgroup") == NULL);
+	free(rw_attr);
 
 	// Fast path: plain shader untouched.
 	const char *plain = "#include <metal_stdlib>\nkernel void k() {}\n";

@@ -148,25 +148,32 @@ static bool decode_stream_chunk(const uint8_t *src, size_t srcLen, compression_a
 
 static bool decode_lz4_raw_buffer(const uint8_t *src, size_t srcLen, uint64_t hintOutSize, NSMutableData *dst) {
 	// Apple's Compression.framework only supports COMPRESSION_LZ4_RAW via
-	// compression_decode_buffer (not compression_stream_init).
-	size_t cap = (hintOutSize > 0 && hintOutSize <= 64ULL * 1024ULL * 1024ULL)
-		? (size_t)hintOutSize
-		: (srcLen < (16ULL * 1024ULL * 1024ULL) ? (srcLen * 4 + 4096) : (64ULL * 1024ULL * 1024ULL));
+	// compression_decode_buffer (not compression_stream_init). Allocate +1 byte
+	// beyond hintOutSize so outLen < cap reliably detects truncation.
+	const size_t kMaxCap = 64ULL * 1024ULL * 1024ULL + 1ULL;
+	size_t cap;
+	if (hintOutSize > 0 && hintOutSize < kMaxCap) {
+		cap = (size_t)hintOutSize + 1;
+	} else if (srcLen < (16ULL * 1024ULL * 1024ULL)) {
+		cap = srcLen * 4 + 4096;
+	} else {
+		cap = kMaxCap;
+	}
 	if (cap < 4096) cap = 4096;
 
-	for (int attempt = 0; attempt < 4; ++attempt) {
+	for (int attempt = 0; attempt < 16; ++attempt) {
 		uint8_t *buf = (uint8_t *)malloc(cap);
 		if (!buf) return false;
 		size_t outLen = compression_decode_buffer(buf, cap, src, srcLen, NULL, COMPRESSION_LZ4_RAW);
-		if (outLen > 0 && (hintOutSize > 0 || outLen < cap)) {
+		if (outLen > 0 && outLen < cap) {
 			[dst appendBytes:buf length:outLen];
 			free(buf);
 			return true;
 		}
 		free(buf);
 		if (outLen == 0) return false;
-		if (cap >= 64ULL * 1024ULL * 1024ULL) return false;
-		cap *= 2;
+		if (cap >= kMaxCap) return false;
+		cap = (cap > kMaxCap / 2) ? kMaxCap : (cap * 2);
 	}
 	return false;
 }
@@ -238,14 +245,20 @@ static bool decode_chunk_for_method(
 		// Check for Apple's MTLIOCompressionContext container:
 		//   Header (24 B): u32 magic (0xbadc0fee), u32 flags, u64 chunkSize, u64 numChunks
 		//   Table (numChunks * 24 B): { u64 isCompressed, u64 offset, u64 byteSize }
-		if (self->_fileSize >= 48) {
+		if (self->_fileSize >= 24) {
 			uint32_t magic = 0;
 			memcpy(&magic, raw, 4);
 			if (magic == 0xbadc0feeU) {
 				uint64_t chunkSize = 0, numChunks = 0;
 				memcpy(&chunkSize, raw + 8, 8);
 				memcpy(&numChunks, raw + 16, 8);
-				if (numChunks > 0 && numChunks <= 1048576ULL &&
+				if (numChunks == 0) {
+					free(raw);
+					self->_decodedData = [NSData data];
+					result = self->_decodedData;
+					return;
+				}
+				if (numChunks <= 1048576ULL &&
 				    24ULL + numChunks * 24ULL <= self->_fileSize) {
 					bool allOk = true;
 					if (numChunks >= 4) {
@@ -298,14 +311,22 @@ static bool decode_chunk_for_method(
 							allOk = !atomic_load_explicit(&anyFail, memory_order_acquire);
 							if (allOk) {
 								size_t totalLen = 0;
-								for (uint64_t c = 0; c < numChunks; ++c) totalLen += partLens[c];
-								[decoded setLength:totalLen];
-								uint8_t *dstBytes = (uint8_t *)decoded.mutableBytes;
-								size_t cursor = 0;
 								for (uint64_t c = 0; c < numChunks; ++c) {
-									if (partLens[c] > 0) {
-										memcpy(dstBytes + cursor, parts[c], partLens[c]);
-										cursor += partLens[c];
+									if (partLens[c] > SIZE_MAX - totalLen) {
+										allOk = false;
+										break;
+									}
+									totalLen += partLens[c];
+								}
+								if (allOk) {
+									[decoded setLength:totalLen];
+									uint8_t *dstBytes = (uint8_t *)decoded.mutableBytes;
+									size_t cursor = 0;
+									for (uint64_t c = 0; c < numChunks; ++c) {
+										if (partLens[c] > 0) {
+											memcpy(dstBytes + cursor, parts[c], partLens[c]);
+											cursor += partLens[c];
+										}
 									}
 								}
 							}
@@ -439,6 +460,96 @@ typedef NS_ENUM(NSInteger, M3CIOOpKind) {
                   concurrency:(dispatch_semaphore_t)inFlightSem;
 @end
 
+static NSUInteger m3c_pixel_format_block_height(MTLPixelFormat fmt) {
+	switch (fmt) {
+		case MTLPixelFormatBC1_RGBA:
+		case MTLPixelFormatBC1_RGBA_sRGB:
+		case MTLPixelFormatBC2_RGBA:
+		case MTLPixelFormatBC2_RGBA_sRGB:
+		case MTLPixelFormatBC3_RGBA:
+		case MTLPixelFormatBC3_RGBA_sRGB:
+		case MTLPixelFormatBC4_RUnorm:
+		case MTLPixelFormatBC4_RSnorm:
+		case MTLPixelFormatBC5_RGUnorm:
+		case MTLPixelFormatBC5_RGSnorm:
+		case MTLPixelFormatBC6H_RGBFloat:
+		case MTLPixelFormatBC6H_RGBUfloat:
+		case MTLPixelFormatBC7_RGBAUnorm:
+		case MTLPixelFormatBC7_RGBAUnorm_sRGB:
+		case MTLPixelFormatEAC_R11Unorm:
+		case MTLPixelFormatEAC_R11Snorm:
+		case MTLPixelFormatEAC_RG11Unorm:
+		case MTLPixelFormatEAC_RG11Snorm:
+		case MTLPixelFormatEAC_RGBA8:
+		case MTLPixelFormatEAC_RGBA8_sRGB:
+		case MTLPixelFormatETC2_RGB8:
+		case MTLPixelFormatETC2_RGB8_sRGB:
+		case MTLPixelFormatETC2_RGB8A1:
+		case MTLPixelFormatETC2_RGB8A1_sRGB:
+		case MTLPixelFormatASTC_4x4_sRGB:
+		case MTLPixelFormatASTC_4x4_LDR:
+		case MTLPixelFormatASTC_4x4_HDR:
+		case MTLPixelFormatASTC_5x4_sRGB:
+		case MTLPixelFormatASTC_5x4_LDR:
+		case MTLPixelFormatASTC_5x4_HDR:
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+		case MTLPixelFormatPVRTC_RGB_2BPP:
+		case MTLPixelFormatPVRTC_RGB_2BPP_sRGB:
+		case MTLPixelFormatPVRTC_RGB_4BPP:
+		case MTLPixelFormatPVRTC_RGB_4BPP_sRGB:
+		case MTLPixelFormatPVRTC_RGBA_2BPP:
+		case MTLPixelFormatPVRTC_RGBA_2BPP_sRGB:
+		case MTLPixelFormatPVRTC_RGBA_4BPP:
+		case MTLPixelFormatPVRTC_RGBA_4BPP_sRGB:
+#pragma clang diagnostic pop
+			return 4;
+		case MTLPixelFormatASTC_5x5_sRGB:
+		case MTLPixelFormatASTC_5x5_LDR:
+		case MTLPixelFormatASTC_5x5_HDR:
+		case MTLPixelFormatASTC_6x5_sRGB:
+		case MTLPixelFormatASTC_6x5_LDR:
+		case MTLPixelFormatASTC_6x5_HDR:
+		case MTLPixelFormatASTC_8x5_sRGB:
+		case MTLPixelFormatASTC_8x5_LDR:
+		case MTLPixelFormatASTC_8x5_HDR:
+		case MTLPixelFormatASTC_10x5_sRGB:
+		case MTLPixelFormatASTC_10x5_LDR:
+		case MTLPixelFormatASTC_10x5_HDR:
+			return 5;
+		case MTLPixelFormatASTC_6x6_sRGB:
+		case MTLPixelFormatASTC_6x6_LDR:
+		case MTLPixelFormatASTC_6x6_HDR:
+		case MTLPixelFormatASTC_8x6_sRGB:
+		case MTLPixelFormatASTC_8x6_LDR:
+		case MTLPixelFormatASTC_8x6_HDR:
+		case MTLPixelFormatASTC_10x6_sRGB:
+		case MTLPixelFormatASTC_10x6_LDR:
+		case MTLPixelFormatASTC_10x6_HDR:
+			return 6;
+		case MTLPixelFormatASTC_8x8_sRGB:
+		case MTLPixelFormatASTC_8x8_LDR:
+		case MTLPixelFormatASTC_8x8_HDR:
+		case MTLPixelFormatASTC_10x8_sRGB:
+		case MTLPixelFormatASTC_10x8_LDR:
+		case MTLPixelFormatASTC_10x8_HDR:
+			return 8;
+		case MTLPixelFormatASTC_10x10_sRGB:
+		case MTLPixelFormatASTC_10x10_LDR:
+		case MTLPixelFormatASTC_10x10_HDR:
+		case MTLPixelFormatASTC_12x10_sRGB:
+		case MTLPixelFormatASTC_12x10_LDR:
+		case MTLPixelFormatASTC_12x10_HDR:
+			return 10;
+		case MTLPixelFormatASTC_12x12_sRGB:
+		case MTLPixelFormatASTC_12x12_LDR:
+		case MTLPixelFormatASTC_12x12_HDR:
+			return 12;
+		default:
+			return 1;
+	}
+}
+
 @implementation M3CIOCommandBuffer {
 	M3CIOCommandQueue *_queue;
 	dispatch_queue_t _dq;
@@ -449,10 +560,11 @@ typedef NS_ENUM(NSInteger, M3CIOOpKind) {
 	NSMutableArray<M3CIOOp *> *_ops;
 	NSMutableArray<MTLIOCommandBufferHandler> *_handlers;
 	dispatch_semaphore_t _doneSem;
+	dispatch_semaphore_t _activeWaitSem;
 	pthread_mutex_t _lock;
 	_Atomic NSInteger _status;
 	_Atomic BOOL _cancelRequested;
-	BOOL _committed;
+	_Atomic BOOL _committed;
 	NSError *_error;
 }
 
@@ -476,6 +588,7 @@ typedef NS_ENUM(NSInteger, M3CIOOpKind) {
 	pthread_mutex_init(&_lock, NULL);
 	atomic_store(&_status, MTLIOStatusPending);
 	atomic_store(&_cancelRequested, NO);
+	atomic_store(&_committed, NO);
 	return self;
 }
 
@@ -509,6 +622,11 @@ typedef NS_ENUM(NSInteger, M3CIOOpKind) {
 	}
 }
 
+- (void)appendOp:(M3CIOOp *)op {
+	if (atomic_load_explicit(&_committed, memory_order_acquire)) return;
+	[_ops addObject:op];
+}
+
 - (void)loadBytes:(void *)pointer
              size:(NSUInteger)size
      sourceHandle:(id<MTLIOFileHandle>)sourceHandle
@@ -519,7 +637,7 @@ sourceHandleOffset:(NSUInteger)sourceHandleOffset {
 	op.size = size;
 	op.handle = (M3CIOFileHandle *)sourceHandle;
 	op.srcOffset = sourceHandleOffset;
-	[_ops addObject:op];
+	[self appendOp:op];
 }
 
 - (void)loadBuffer:(id<MTLBuffer>)buffer
@@ -534,7 +652,7 @@ sourceHandleOffset:(NSUInteger)sourceHandleOffset {
 	op.size = size;
 	op.handle = (M3CIOFileHandle *)sourceHandle;
 	op.srcOffset = sourceHandleOffset;
-	[_ops addObject:op];
+	[self appendOp:op];
 }
 
 - (void)loadTexture:(id<MTLTexture>)texture
@@ -557,7 +675,7 @@ sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
 	op.dstOrigin = destinationOrigin;
 	op.handle = (M3CIOFileHandle *)sourceHandle;
 	op.srcOffset = sourceHandleOffset;
-	[_ops addObject:op];
+	[self appendOp:op];
 }
 
 - (void)copyStatusToBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset {
@@ -565,7 +683,7 @@ sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
 	op.kind = M3CIOOpCopyStatus;
 	op.buffer = buffer;
 	op.dstOffset = offset;
-	[_ops addObject:op];
+	[self appendOp:op];
 }
 
 - (void)waitForEvent:(id<MTLSharedEvent>)event value:(uint64_t)value {
@@ -573,7 +691,7 @@ sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
 	op.kind = M3CIOOpWaitEvent;
 	op.event = event;
 	op.eventValue = value;
-	[_ops addObject:op];
+	[self appendOp:op];
 }
 
 - (void)signalEvent:(id<MTLSharedEvent>)event value:(uint64_t)value {
@@ -581,13 +699,13 @@ sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
 	op.kind = M3CIOOpSignalEvent;
 	op.event = event;
 	op.eventValue = value;
-	[_ops addObject:op];
+	[self appendOp:op];
 }
 
 - (void)addBarrier {
 	M3CIOOp *op = [M3CIOOp new];
 	op.kind = M3CIOOpBarrier;
-	[_ops addObject:op];
+	[self appendOp:op];
 }
 
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
@@ -596,6 +714,12 @@ sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
 
 - (void)tryCancel {
 	atomic_store_explicit(&_cancelRequested, YES, memory_order_release);
+	pthread_mutex_lock(&_lock);
+	dispatch_semaphore_t waitSem = _activeWaitSem;
+	pthread_mutex_unlock(&_lock);
+	if (waitSem) {
+		dispatch_semaphore_signal(waitSem);
+	}
 }
 
 - (void)waitUntilCompleted {
@@ -615,12 +739,13 @@ sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
 }
 
 - (void)writeStatus:(MTLIOStatus)st toBuffer:(id<MTLBuffer>)buf offset:(NSUInteger)offset {
-	if (!buf || offset + sizeof(uint32_t) > buf.length) return;
+	if (!buf || offset > buf.length || sizeof(uint32_t) > buf.length - offset) return;
 	uint32_t raw = (uint32_t)st;
 	if (buf.storageMode == MTLStorageModePrivate) {
 		id<MTLBuffer> tmp = [_queue.device newBufferWithBytes:&raw length:sizeof(raw) options:MTLResourceStorageModeShared];
-		id<MTLCommandBuffer> cb = [_mtlQueue commandBuffer];
+		id<MTLCommandBuffer> cb = tmp ? [_mtlQueue commandBuffer] : nil;
 		id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+		if (!blit) return;
 		[blit copyFromBuffer:tmp sourceOffset:0 toBuffer:buf destinationOffset:offset size:sizeof(raw)];
 		[blit endEncoding];
 		[cb commit];
@@ -639,8 +764,18 @@ sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
 	MTLIOStatus finalStatus = MTLIOStatusComplete;
 	NSError *finalError = nil;
 	NSMutableArray<M3CIOOp *> *statusCopies = [NSMutableArray array];
+	NSMutableArray<M3CIOOp *> *trailingSignals = [NSMutableArray array];
 
-	for (M3CIOOp *op in _ops) {
+	NSInteger lastWorkIdx = -1;
+	for (NSUInteger idx = 0; idx < _ops.count; ++idx) {
+		M3CIOOpKind k = _ops[idx].kind;
+		if (k != M3CIOOpCopyStatus && k != M3CIOOpSignalEvent && k != M3CIOOpBarrier) {
+			lastWorkIdx = (NSInteger)idx;
+		}
+	}
+
+	for (NSUInteger idx = 0; idx < _ops.count; ++idx) {
+		M3CIOOp *op = _ops[idx];
 		if (op.kind == M3CIOOpCopyStatus) {
 			[statusCopies addObject:op];
 			continue;
@@ -660,18 +795,39 @@ sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
 			case M3CIOOpWaitEvent: {
 				if (op.event && op.event.signaledValue < op.eventValue) {
 					dispatch_semaphore_t evSem = dispatch_semaphore_create(0);
+					pthread_mutex_lock(&_lock);
+					_activeWaitSem = evSem;
+					BOOL cancelled = atomic_load_explicit(&_cancelRequested, memory_order_acquire);
+					pthread_mutex_unlock(&_lock);
+					if (cancelled) {
+						pthread_mutex_lock(&_lock);
+						_activeWaitSem = nil;
+						pthread_mutex_unlock(&_lock);
+						finalStatus = MTLIOStatusCancelled;
+						break;
+					}
 					MTLSharedEventListener *listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)];
 					[op.event notifyListener:listener atValue:op.eventValue block:^(id<MTLSharedEvent> e, uint64_t v) {
 						(void)e; (void)v;
 						dispatch_semaphore_signal(evSem);
 					}];
 					dispatch_semaphore_wait(evSem, DISPATCH_TIME_FOREVER);
+					pthread_mutex_lock(&_lock);
+					_activeWaitSem = nil;
+					pthread_mutex_unlock(&_lock);
+					if (atomic_load_explicit(&_cancelRequested, memory_order_acquire)) {
+						finalStatus = MTLIOStatusCancelled;
+					}
 				}
 				break;
 			}
 
 			case M3CIOOpSignalEvent: {
-				if (op.event) {
+				// Defer signals encoded after copyStatusToBuffer: (and after all load/wait work)
+				// so waiters waking on the event observe the written status buffer.
+				if ((NSInteger)idx > lastWorkIdx && statusCopies.count > 0) {
+					[trailingSignals addObject:op];
+				} else if (op.event) {
 					op.event.signaledValue = op.eventValue;
 				}
 				break;
@@ -702,6 +858,7 @@ sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
 					finalError = m3c_io_error(MTLIOErrorInternal, @"loadBuffer exceeds destination MTLBuffer bounds");
 					break;
 				}
+				if (op.size == 0) break;
 				NSError *err = nil;
 				if (op.buffer.storageMode != MTLStorageModePrivate) {
 					uint8_t *dst = (uint8_t *)op.buffer.contents + op.dstOffset;
@@ -747,10 +904,28 @@ sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
 					finalError = m3c_io_error(MTLIOErrorInternal, @"Invalid handle or destination MTLTexture");
 					break;
 				}
-				NSUInteger sliceBytes = op.bytesPerImage > 0
-					? op.bytesPerImage
-					: (op.bytesPerRow * op.texSize.height);
-				NSUInteger totalBytes = sliceBytes * (op.texSize.depth > 0 ? op.texSize.depth : 1);
+				NSUInteger sliceBytes = 0;
+				if (op.bytesPerImage > 0) {
+					sliceBytes = op.bytesPerImage;
+				} else {
+					NSUInteger blockH = m3c_pixel_format_block_height(op.texture.pixelFormat);
+					NSUInteger rowCount = (op.texSize.height == 0)
+						? 0
+						: ((op.texSize.height - 1) / blockH + 1);
+					if (rowCount > 0 && op.bytesPerRow > NSUIntegerMax / rowCount) {
+						finalStatus = MTLIOStatusError;
+						finalError = m3c_io_error(MTLIOErrorInternal, @"loadTexture byte count overflow");
+						break;
+					}
+					sliceBytes = op.bytesPerRow * rowCount;
+				}
+				NSUInteger depth = op.texSize.depth > 0 ? op.texSize.depth : 1;
+				if (sliceBytes > NSUIntegerMax / depth) {
+					finalStatus = MTLIOStatusError;
+					finalError = m3c_io_error(MTLIOErrorInternal, @"loadTexture total byte count overflow");
+					break;
+				}
+				NSUInteger totalBytes = sliceBytes * depth;
 				if (totalBytes == 0) break;
 
 				id<MTLIOScratchBuffer> scratch = nil;
@@ -799,6 +974,13 @@ sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
 	for (M3CIOOp *sc in statusCopies) {
 		[self writeStatus:finalStatus toBuffer:sc.buffer offset:sc.dstOffset];
 	}
+	if (finalStatus == MTLIOStatusComplete) {
+		for (M3CIOOp *sig in trailingSignals) {
+			if (sig.event) {
+				sig.event.signaledValue = sig.eventValue;
+			}
+		}
+	}
 
 	NSArray<MTLIOCommandBufferHandler> *handlersCopy = nil;
 	pthread_mutex_lock(&_lock);
@@ -816,13 +998,10 @@ sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
 }
 
 - (void)commit {
-	pthread_mutex_lock(&_lock);
-	if (_committed) {
-		pthread_mutex_unlock(&_lock);
+	BOOL expected = NO;
+	if (!atomic_compare_exchange_strong_explicit(&_committed, &expected, YES, memory_order_acq_rel, memory_order_acquire)) {
 		return;
 	}
-	_committed = YES;
-	pthread_mutex_unlock(&_lock);
 
 	dispatch_async(_dq, ^{
 		@autoreleasepool {

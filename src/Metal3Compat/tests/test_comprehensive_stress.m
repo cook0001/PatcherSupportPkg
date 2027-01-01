@@ -96,7 +96,7 @@ static void suiteA_io_stress(id<MTLDevice> dev) {
 		assert(cb.status == MTLIOStatusError && cb.error != nil);
 	}
 
-	// A3. tryCancel -> MTLIOStatusCancelled + copyStatusToBuffer writes MTLIOStatusCancelled (1)
+	// A3. tryCancel while blocked in waitForEvent -> wakes promptly without signaling gate
 	{
 		id<MTLSharedEvent> gate = [dev newSharedEvent];
 		id<MTLBuffer> statusBuf = [dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
@@ -105,12 +105,43 @@ static void suiteA_io_stress(id<MTLDevice> dev) {
 		[cb waitForEvent:gate value:1];
 		[cb loadBytes:tmp size:64 sourceHandle:rawFH sourceHandleOffset:0];
 		[cb copyStatusToBuffer:statusBuf offset:0];
-		[cb tryCancel];
 		[cb commit];
-		gate.signaledValue = 1;
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+			[cb tryCancel];
+		});
 		[cb waitUntilCompleted];
 		assert(cb.status == MTLIOStatusCancelled);
 		assert(*(uint32_t *)statusBuf.contents == (uint32_t)MTLIOStatusCancelled);
+	}
+
+	// A3b. BC7 2D loadTexture with sourceBytesPerImage=0 + 0-byte private loadBuffer
+	{
+		size_t bc7Size = 16 * 16 * 16; // 64x64 BC7 = 16x16 blocks * 16B
+		uint8_t *bc7Data = calloc(1, bc7Size);
+		assert(bc7Data != NULL);
+		memset(bc7Data, 0xA5, bc7Size);
+		NSString *bc7Path = @"/tmp/m3c_stress_bc7.bin";
+		[[NSData dataWithBytes:bc7Data length:bc7Size] writeToFile:bc7Path atomically:YES];
+		M3CIOFileHandle *bc7FH = [[M3CIOFileHandle alloc] initWithURL:[NSURL fileURLWithPath:bc7Path]
+		                                                   compressed:NO
+		                                            compressionMethod:MTLIOCompressionMethodLZFSE
+		                                                        error:&err];
+		assert(bc7FH != nil);
+		MTLTextureDescriptor *btd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBC7_RGBAUnorm width:64 height:64 mipmapped:NO];
+		btd.storageMode = MTLStorageModePrivate;
+		btd.usage = MTLTextureUsageShaderRead;
+		id<MTLTexture> bc7Tex = [dev newTextureWithDescriptor:btd];
+		id<MTLBuffer> priv0 = [dev newBufferWithLength:64 options:MTLResourceStorageModePrivate];
+		id<MTLIOCommandBuffer> cb = [ioq commandBuffer];
+		[cb loadTexture:bc7Tex slice:0 level:0 size:MTLSizeMake(64, 64, 1)
+		  sourceBytesPerRow:256 sourceBytesPerImage:0
+		  destinationOrigin:MTLOriginMake(0, 0, 0) sourceHandle:bc7FH sourceHandleOffset:0];
+		[cb loadBuffer:priv0 offset:0 size:0 sourceHandle:bc7FH sourceHandleOffset:0];
+		[cb commit];
+		[cb waitUntilCompleted];
+		assert(cb.status == MTLIOStatusComplete && cb.error == nil);
+		unlink(bc7Path.UTF8String);
+		free(bc7Data);
 	}
 
 	// A4. Custom MTLIOScratchBufferAllocator (success + nil cancellation)
@@ -569,7 +600,7 @@ static void suiteC_metalfx_quality_and_bench(id<MTLDevice> dev) {
 		for (int i = 0; i < N; i++) { id<MTLCommandBuffer> cb = [q commandBuffer]; [swSc encodeToCommandBuffer:cb]; [cb commit]; [cb waitUntilCompleted]; }
 		double swMs = (now_ms() - t1) / N;
 
-		printf("    Bench %-15s: Native=%.2f ms/f  CleanRoom(EAS+RCAS)=%.2f ms/f\n",
+		printf("    Bench %-15s: Native=%.2f ms/f  CleanRoom(CatmullRom+CAS)=%.2f ms/f\n",
 		       res[r].label, nativeMs, swMs);
 	}
 }

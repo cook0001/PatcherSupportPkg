@@ -413,7 +413,7 @@ static void check_sw_metalfx_and_benchmark(id<MTLDevice> dev) {
 			[cb waitUntilCompleted];
 		}
 		double avgMs = (now_ms() - t0) / frames;
-		printf("    Benchmark 1440x900 -> 2880x1800 Retina (RGBA16Float, 2-pass EAS+RCAS): %.2f ms/frame [PASS]\n", avgMs);
+		printf("    Benchmark 1440x900 -> 2880x1800 Retina (RGBA16Float, Catmull-Rom+CAS): %.2f ms/frame [PASS]\n", avgMs);
 	}
 }
 

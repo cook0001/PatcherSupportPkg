@@ -58,9 +58,27 @@ typedef BOOL (*SupportsFamilyFn)(id, SEL, long);
 typedef BOOL (*SupportsFSFn)(id, SEL, unsigned long);
 typedef NS_RETURNS_RETAINED id (*InitAccelFn)(__attribute__((ns_consumed)) id, SEL, unsigned int);
 
+enum {
+	kCfgPromoteMac2          = 1u << 0,
+	kCfgPromoteMetal3        = 1u << 1,
+	kCfgRewriteShaders       = 1u << 2,
+	kCfgSanitizeOptions      = 1u << 3,
+	kCfgEnableSwIO           = 1u << 4,
+	kCfgForceSwIO            = 1u << 5,
+	kCfgEnableSwMetalFX      = 1u << 6,
+	kCfgForceSwMetalFX       = 1u << 7,
+	kCfgDebugLogging         = 1u << 8,
+};
+
+enum {
+	kNativeIOUnknown = 0,
+	kNativeIOAvailable = 1,
+	kNativeIOUseSW = 2,
+};
+
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_bool g_installed = false;
-static M3CConfig g_cfg = { 0 };
+static atomic_uint_fast32_t g_cfg_bits = 0;
 
 static atomic_uint_fast64_t g_family_promoted = 0;
 static atomic_uint_fast64_t g_family_denied = 0;
@@ -72,9 +90,10 @@ static atomic_uint_fast64_t g_sw_metalfx_scalers = 0;
 static atomic_uint_fast64_t g_unload_epoch = 1;
 static atomic_uint_fast64_t g_caller_cache[kM3CCallerCacheSize];
 static DyldImagePathFn g_dyld_image_path_fn = NULL;
-static bool g_dyld_init = false;
+static dispatch_once_t g_dyld_once;
 
 static atomic_bool g_nv_fs_hooked = false;
+static atomic_int g_native_io_state = kNativeIOUnknown;
 static atomic_uintptr_t g_orig_supports_family_imp = 0;
 static atomic_uintptr_t g_orig_base_fs_imp = 0;
 static atomic_uintptr_t g_orig_nv_fs_imp = 0;
@@ -85,8 +104,28 @@ static SEL g_orig_new_lib_async = NULL;
 static SEL g_orig_new_io_queue = NULL;
 static SEL g_orig_new_io_file = NULL;
 static SEL g_orig_new_io_file_comp = NULL;
+static SEL g_orig_new_io_handle = NULL;
+static SEL g_orig_new_io_handle_comp = NULL;
 static SEL g_orig_mfx_supports = NULL;
 static SEL g_orig_mfx_new_scaler = NULL;
+
+static inline bool cfg_has(uint32_t bit) {
+	return (atomic_load_explicit(&g_cfg_bits, memory_order_acquire) & bit) != 0;
+}
+
+static uint32_t pack_config_bits(const M3CConfig *cfg) {
+	uint32_t bits = 0;
+	if (cfg->promote_mac2)               bits |= kCfgPromoteMac2;
+	if (cfg->promote_metal3)             bits |= kCfgPromoteMetal3;
+	if (cfg->rewrite_shaders)            bits |= kCfgRewriteShaders;
+	if (cfg->sanitize_compile_options)   bits |= kCfgSanitizeOptions;
+	if (cfg->enable_sw_io_fallback)      bits |= kCfgEnableSwIO;
+	if (cfg->force_sw_io)                bits |= kCfgForceSwIO;
+	if (cfg->enable_sw_metalfx_fallback) bits |= kCfgEnableSwMetalFX;
+	if (cfg->force_sw_metalfx)           bits |= kCfgForceSwMetalFX;
+	if (cfg->debug_logging)              bits |= kCfgDebugLogging;
+	return bits;
+}
 
 static bool env_is_one(const char *name) {
 	const char *v = getenv(name);
@@ -123,12 +162,12 @@ static void on_image_added(const struct mach_header *mh, intptr_t slide) {
 	pthread_mutex_unlock(&g_lock);
 }
 
-static void init_dyld_locked(void) {
-	if (g_dyld_init) return;
-	g_dyld_init = true;
-	g_dyld_image_path_fn = (DyldImagePathFn)dlsym(RTLD_DEFAULT, "dyld_image_path_containing_address");
-	_dyld_register_func_for_remove_image(on_image_removed);
-	_dyld_register_func_for_add_image(on_image_added);
+static void init_dyld_once(void) {
+	dispatch_once(&g_dyld_once, ^{
+		g_dyld_image_path_fn = (DyldImagePathFn)dlsym(RTLD_DEFAULT, "dyld_image_path_containing_address");
+		_dyld_register_func_for_remove_image(on_image_removed);
+		_dyld_register_func_for_add_image(on_image_added);
+	});
 }
 
 static const char *resolve_caller_path(const void *pc) {
@@ -173,12 +212,10 @@ static bool is_system_caller_cached(const void *caller_pc, const char **out_path
 // If an ANGLE-only compat shim (libAngleMetalCompat.dylib or PatcherSupportPkg's
 // in-driver supportsFamily: hook) loaded after m3c_constructor and stacked itself
 // above m3c_supports_family, restore m3c_supports_family as the outermost IMP
-// while preserving our original g_orig_supports_family_imp. Because Metal3Compat
-// promotes Mac2 for all non-system callers (a strict superset of ANGLE callers)
-// while denying all system frameworks, this guarantees clean load-order-independent
-// coexistence without recursion or frame-pointer unwinding issues.
-static void reassert_supports_family_locked(void) {
-	if (!g_cfg.promote_mac2)
+// while preserving our original g_orig_supports_family_imp. Resolve caller image
+// paths outside g_lock to avoid lock-order inversion with dyld's image lock.
+static void reassert_supports_family_if_needed(void) {
+	if (!cfg_has(kCfgPromoteMac2))
 		return;
 	if (atomic_load_explicit(&g_orig_supports_family_imp, memory_order_acquire) == 0)
 		return;
@@ -202,7 +239,11 @@ static void reassert_supports_family_locked(void) {
 		strcmp(base, "AppleIntelBDWGraphicsMTLDriver") == 0 ||
 		strcmp(base, "GeForceMTLDriver") == 0;
 	if (is_known_angle_shim) {
-		(void)method_setImplementation(m, (IMP)m3c_supports_family);
+		pthread_mutex_lock(&g_lock);
+		if (method_getImplementation(m) == cur) {
+			(void)method_setImplementation(m, (IMP)m3c_supports_family);
+		}
+		pthread_mutex_unlock(&g_lock);
 	}
 }
 
@@ -233,13 +274,11 @@ static NS_RETURNS_RETAINED id m3c_init_with_accel_port(__attribute__((ns_consume
 	InitAccelFn orig = (InitAccelFn)atomic_load_explicit(&g_orig_init_accel_imp, memory_order_acquire);
 	id res = orig ? orig(self, _cmd, port) : nil;
 	if (res) {
-		pthread_mutex_lock(&g_lock);
-		reassert_supports_family_locked();
-		if (!atomic_load_explicit(&g_nv_fs_hooked, memory_order_relaxed) &&
+		reassert_supports_family_if_needed();
+		if (!atomic_load_explicit(&g_nv_fs_hooked, memory_order_acquire) &&
 		    m3c_classify_device_class(object_getClassName(res)) == M3C_DEVICE_KEPLER) {
-			hook_nv_featureset_locked(object_getClass(res));
+			ensure_nv_featureset_hooked(object_getClass(res));
 		}
-		pthread_mutex_unlock(&g_lock);
 	}
 	return res;
 }
@@ -272,8 +311,8 @@ static BOOL m3c_supports_family(id self, SEL _cmd, long family) {
 	if (native) return YES;
 
 	const bool want_promote =
-		(family == kM3CFamilyMac2 && g_cfg.promote_mac2) ||
-		(family == kM3CFamilyMetal3 && g_cfg.promote_metal3);
+		(family == kM3CFamilyMac2 && cfg_has(kCfgPromoteMac2)) ||
+		(family == kM3CFamilyMetal3 && cfg_has(kCfgPromoteMetal3));
 	if (!want_promote) return NO;
 
 	M3CDeviceKind kind = M3C_DEVICE_OTHER;
@@ -283,7 +322,7 @@ static BOOL m3c_supports_family(id self, SEL _cmd, long family) {
 	const bool is_sys = is_system_caller_cached(caller_pc, &path);
 	const bool allow = !is_sys;
 	uint64_t n = atomic_fetch_add_explicit(allow ? &g_family_promoted : &g_family_denied, 1, memory_order_relaxed) + 1;
-	if (g_cfg.debug_logging && m3c_should_log_milestone(n)) {
+	if (cfg_has(kCfgDebugLogging) && m3c_should_log_milestone(n)) {
 		const char *p = path ? path : resolve_caller_path(caller_pc);
 		fprintf(stderr, "[Metal3Compat] supportsFamily:%ld %s #%llu device=%s caller=%s\n",
 		        family, allow ? "ALLOW" : "DENY", (unsigned long long)n,
@@ -300,7 +339,7 @@ static BOOL m3c_supports_featureset_common(
 	SupportsFSFn orig_imp
 ) {
 	const BOOL native = orig_imp ? orig_imp(self, _cmd, featureSet) : NO;
-	if (native || !g_cfg.promote_mac2 || featureSet != kM3CFeatureSetMacGPU2v1)
+	if (native || !cfg_has(kCfgPromoteMac2) || featureSet != kM3CFeatureSetMacGPU2v1)
 		return native;
 
 	M3CDeviceKind kind = M3C_DEVICE_OTHER;
@@ -308,7 +347,7 @@ static BOOL m3c_supports_featureset_common(
 
 	const char *path = NULL;
 	const bool is_sys = is_system_caller_cached(caller_pc, &path);
-	if (g_cfg.debug_logging) {
+	if (cfg_has(kCfgDebugLogging)) {
 		const char *p = path ? path : resolve_caller_path(caller_pc);
 		fprintf(stderr, "[Metal3Compat] supportsFeatureSet:%lu %s device=%s caller=%s\n",
 		        featureSet, is_sys ? "DENY" : "ALLOW",
@@ -332,7 +371,7 @@ static BOOL m3c_nv_supports_featureset(id self, SEL _cmd, unsigned long featureS
 }
 
 static unsigned int rewrite_flags_for_device(id dev) {
-	if (!g_cfg.rewrite_shaders) return M3C_SHADER_REWRITE_NONE;
+	if (!cfg_has(kCfgRewriteShaders)) return M3C_SHADER_REWRITE_NONE;
 	M3CDeviceKind kind = M3C_DEVICE_OTHER;
 	if (!is_legacy_mac1_device(dev, &kind)) return M3C_SHADER_REWRITE_NONE;
 	if (kind == M3C_DEVICE_INTEL_MAC1) return M3C_SHADER_REWRITE_ALL_INTEL_MAC1;
@@ -358,7 +397,7 @@ static NSString *maybe_rewrite_source(id dev, NSString *source) {
 	if (!res) return source;
 
 	uint64_t n = atomic_fetch_add_explicit(&g_shaders_rewritten, 1, memory_order_relaxed) + 1;
-	if (g_cfg.debug_logging && m3c_should_log_milestone(n)) {
+	if (cfg_has(kCfgDebugLogging) && m3c_should_log_milestone(n)) {
 		fprintf(stderr, "[Metal3Compat] rewriteShader #%llu device=%s flags=0x%x\n",
 		        (unsigned long long)n, object_getClassName(dev), applied);
 	}
@@ -366,7 +405,7 @@ static NSString *maybe_rewrite_source(id dev, NSString *source) {
 }
 
 static MTLCompileOptions *maybe_sanitize_options(id dev, MTLCompileOptions *options) {
-	if (!options || !g_cfg.sanitize_compile_options) return options;
+	if (!options || !cfg_has(kCfgSanitizeOptions)) return options;
 	M3CDeviceKind kind = M3C_DEVICE_OTHER;
 	if (!is_legacy_mac1_device(dev, &kind)) return options;
 
@@ -421,52 +460,105 @@ static void m3c_new_library_async(id self, SEL _cmd, NSString *source, MTLCompil
 // MTLIOCommandQueue / MTLIOFileHandle fallback hooks
 // ============================================================================
 
+// Ensure MTLIOFileHandle and MTLIOCommandQueue always come from the same
+// implementation (native or software) even when a file handle is opened first.
+static bool should_use_sw_io_for_handle(id dev) {
+	if (cfg_has(kCfgForceSwIO)) return true;
+	if (!cfg_has(kCfgEnableSwIO)) return false;
+
+	int st = atomic_load_explicit(&g_native_io_state, memory_order_acquire);
+	if (st == kNativeIOUseSW) return true;
+	if (st == kNativeIOAvailable) return false;
+
+	if (is_legacy_mac1_device(dev, NULL) && g_orig_new_io_queue &&
+	    [dev respondsToSelector:g_orig_new_io_queue]) {
+		typedef NS_RETURNS_RETAINED id (*Fn)(id, SEL, id, NSError *__autoreleasing *);
+		MTLIOCommandQueueDescriptor *probeDesc = [MTLIOCommandQueueDescriptor new];
+		NSError *probeErr = nil;
+		id probeQ = ((Fn)objc_msgSend)(dev, g_orig_new_io_queue, probeDesc, &probeErr);
+		int resolved = probeQ ? kNativeIOAvailable : kNativeIOUseSW;
+		atomic_store_explicit(&g_native_io_state, resolved, memory_order_release);
+		return resolved == kNativeIOUseSW;
+	}
+	return false;
+}
+
 static NS_RETURNS_RETAINED id<MTLIOCommandQueue> m3c_new_io_queue(id self, SEL _cmd, MTLIOCommandQueueDescriptor *desc, NSError *__autoreleasing *error) {
 	(void)_cmd;
-	if (!g_cfg.force_sw_io && g_orig_new_io_queue) {
+	const bool forceSw = cfg_has(kCfgForceSwIO);
+	const bool enableSw = cfg_has(kCfgEnableSwIO);
+	if (!forceSw && g_orig_new_io_queue && [self respondsToSelector:g_orig_new_io_queue]) {
 		typedef NS_RETURNS_RETAINED id (*Fn)(id, SEL, id, NSError *__autoreleasing *);
 		NSError *nativeErr = nil;
 		id native = ((Fn)objc_msgSend)(self, g_orig_new_io_queue, desc, &nativeErr);
-		if (native) return native;
-		if (!g_cfg.enable_sw_io_fallback) {
+		if (native) {
+			atomic_store_explicit(&g_native_io_state, kNativeIOAvailable, memory_order_release);
+			return native;
+		}
+		if (!enableSw) {
 			if (error) *error = nativeErr;
 			return nil;
 		}
+		atomic_store_explicit(&g_native_io_state, kNativeIOUseSW, memory_order_release);
 	}
-	if (!g_cfg.enable_sw_io_fallback && !g_cfg.force_sw_io) return nil;
+	if (!enableSw && !forceSw) return nil;
 	id<MTLIOCommandQueue> sw = [[M3CIOCommandQueue alloc] initWithDevice:self descriptor:desc error:error];
 	if (sw) atomic_fetch_add_explicit(&g_sw_io_queues, 1, memory_order_relaxed);
 	return sw;
 }
 
-static NS_RETURNS_RETAINED id<MTLIOFileHandle> m3c_new_io_file(id self, SEL _cmd, NSURL *url, NSError *__autoreleasing *error) {
-	(void)_cmd;
-	if (!g_cfg.force_sw_io && g_orig_new_io_file) {
+static NS_RETURNS_RETAINED id<MTLIOFileHandle> m3c_new_io_file_common(id self, SEL origSel, NSURL *url, NSError *__autoreleasing *error) {
+	const bool forceSw = cfg_has(kCfgForceSwIO);
+	const bool enableSw = cfg_has(kCfgEnableSwIO);
+	if (!should_use_sw_io_for_handle(self) && origSel && [self respondsToSelector:origSel]) {
 		typedef NS_RETURNS_RETAINED id (*Fn)(id, SEL, id, NSError *__autoreleasing *);
 		NSError *nativeErr = nil;
-		id native = ((Fn)objc_msgSend)(self, g_orig_new_io_file, url, &nativeErr);
+		id native = ((Fn)objc_msgSend)(self, origSel, url, &nativeErr);
 		if (native) return native;
-		if (!g_cfg.enable_sw_io_fallback) {
+		if (!enableSw) {
 			if (error) *error = nativeErr;
 			return nil;
 		}
 	}
+	if (!enableSw && !forceSw) return nil;
 	return [[M3CIOFileHandle alloc] initWithURL:url compressed:NO compressionMethod:MTLIOCompressionMethodLZFSE error:error];
+}
+
+static NS_RETURNS_RETAINED id<MTLIOFileHandle> m3c_new_io_file_comp_common(id self, SEL origSel, NSURL *url, MTLIOCompressionMethod method, NSError *__autoreleasing *error) {
+	const bool forceSw = cfg_has(kCfgForceSwIO);
+	const bool enableSw = cfg_has(kCfgEnableSwIO);
+	if (!should_use_sw_io_for_handle(self) && origSel && [self respondsToSelector:origSel]) {
+		typedef NS_RETURNS_RETAINED id (*Fn)(id, SEL, id, MTLIOCompressionMethod, NSError *__autoreleasing *);
+		NSError *nativeErr = nil;
+		id native = ((Fn)objc_msgSend)(self, origSel, url, method, &nativeErr);
+		if (native) return native;
+		if (!enableSw) {
+			if (error) *error = nativeErr;
+			return nil;
+		}
+	}
+	if (!enableSw && !forceSw) return nil;
+	return [[M3CIOFileHandle alloc] initWithURL:url compressed:YES compressionMethod:method error:error];
+}
+
+static NS_RETURNS_RETAINED id<MTLIOFileHandle> m3c_new_io_file(id self, SEL _cmd, NSURL *url, NSError *__autoreleasing *error) {
+	(void)_cmd;
+	return m3c_new_io_file_common(self, g_orig_new_io_file, url, error);
 }
 
 static NS_RETURNS_RETAINED id<MTLIOFileHandle> m3c_new_io_file_comp(id self, SEL _cmd, NSURL *url, MTLIOCompressionMethod method, NSError *__autoreleasing *error) {
 	(void)_cmd;
-	if (!g_cfg.force_sw_io && g_orig_new_io_file_comp) {
-		typedef NS_RETURNS_RETAINED id (*Fn)(id, SEL, id, MTLIOCompressionMethod, NSError *__autoreleasing *);
-		NSError *nativeErr = nil;
-		id native = ((Fn)objc_msgSend)(self, g_orig_new_io_file_comp, url, method, &nativeErr);
-		if (native) return native;
-		if (!g_cfg.enable_sw_io_fallback) {
-			if (error) *error = nativeErr;
-			return nil;
-		}
-	}
-	return [[M3CIOFileHandle alloc] initWithURL:url compressed:YES compressionMethod:method error:error];
+	return m3c_new_io_file_comp_common(self, g_orig_new_io_file_comp, url, method, error);
+}
+
+static NS_RETURNS_RETAINED id<MTLIOFileHandle> m3c_new_io_handle(id self, SEL _cmd, NSURL *url, NSError *__autoreleasing *error) {
+	(void)_cmd;
+	return m3c_new_io_file_common(self, g_orig_new_io_handle, url, error);
+}
+
+static NS_RETURNS_RETAINED id<MTLIOFileHandle> m3c_new_io_handle_comp(id self, SEL _cmd, NSURL *url, MTLIOCompressionMethod method, NSError *__autoreleasing *error) {
+	(void)_cmd;
+	return m3c_new_io_file_comp_common(self, g_orig_new_io_handle_comp, url, method, error);
 }
 
 // ============================================================================
@@ -475,12 +567,14 @@ static NS_RETURNS_RETAINED id<MTLIOFileHandle> m3c_new_io_file_comp(id self, SEL
 
 static BOOL m3c_metalfx_supports_device(id self, SEL _cmd, id<MTLDevice> device) {
 	(void)_cmd;
-	if (!g_cfg.force_sw_metalfx && g_orig_mfx_supports) {
+	const bool forceSw = cfg_has(kCfgForceSwMetalFX);
+	const bool enableSw = cfg_has(kCfgEnableSwMetalFX);
+	if (!forceSw && g_orig_mfx_supports) {
 		typedef BOOL (*Fn)(id, SEL, id);
 		if (((Fn)objc_msgSend)(self, g_orig_mfx_supports, device))
 			return YES;
 	}
-	if (g_cfg.enable_sw_metalfx_fallback || g_cfg.force_sw_metalfx) {
+	if (enableSw || forceSw) {
 		return [M3CSpatialScaler supportsDevice:device];
 	}
 	return NO;
@@ -488,12 +582,14 @@ static BOOL m3c_metalfx_supports_device(id self, SEL _cmd, id<MTLDevice> device)
 
 static NS_RETURNS_RETAINED id<MTLFXSpatialScaler> m3c_metalfx_new_scaler(id self, SEL _cmd, id<MTLDevice> device) {
 	(void)_cmd;
-	if (!g_cfg.force_sw_metalfx && g_orig_mfx_new_scaler) {
+	const bool forceSw = cfg_has(kCfgForceSwMetalFX);
+	const bool enableSw = cfg_has(kCfgEnableSwMetalFX);
+	if (!forceSw && g_orig_mfx_new_scaler) {
 		typedef NS_RETURNS_RETAINED id (*Fn)(id, SEL, id);
 		id native = ((Fn)objc_msgSend)(self, g_orig_mfx_new_scaler, device);
 		if (native) return native;
 	}
-	if (g_cfg.enable_sw_metalfx_fallback || g_cfg.force_sw_metalfx) {
+	if (enableSw || forceSw) {
 		id<MTLFXSpatialScaler> sw = [[M3CSpatialScaler alloc] initWithDevice:device descriptor:self error:nil];
 		if (sw) atomic_fetch_add_explicit(&g_sw_metalfx_scalers, 1, memory_order_relaxed);
 		return sw;
@@ -620,15 +716,18 @@ bool m3c_install_with_config(const M3CConfig *cfg) {
 	if (!cfg) return false;
 	if (env_is_one(METAL3_COMPAT_DISABLE_ENV)) return false;
 
+	init_dyld_once();
+
 	pthread_mutex_lock(&g_lock);
-	g_cfg = *cfg;
-	init_dyld_locked();
+	atomic_store_explicit(&g_cfg_bits, pack_config_bits(cfg), memory_order_release);
 
 	if (!g_orig_new_lib_sync)        g_orig_new_lib_sync        = sel_registerName("_m3c_orig_newLibraryWithSource:options:error:");
 	if (!g_orig_new_lib_async)       g_orig_new_lib_async       = sel_registerName("_m3c_orig_newLibraryWithSource:options:completionHandler:");
 	if (!g_orig_new_io_queue)        g_orig_new_io_queue        = sel_registerName("_m3c_orig_newIOCommandQueueWithDescriptor:error:");
 	if (!g_orig_new_io_file)         g_orig_new_io_file         = sel_registerName("_m3c_orig_newIOFileHandleWithURL:error:");
 	if (!g_orig_new_io_file_comp)    g_orig_new_io_file_comp    = sel_registerName("_m3c_orig_newIOFileHandleWithURL:compressionMethod:error:");
+	if (!g_orig_new_io_handle)       g_orig_new_io_handle       = sel_registerName("_m3c_orig_newIOHandleWithURL:error:");
+	if (!g_orig_new_io_handle_comp)  g_orig_new_io_handle_comp  = sel_registerName("_m3c_orig_newIOHandleWithURL:compressionMethod:error:");
 	if (!g_orig_mfx_supports)        g_orig_mfx_supports        = sel_registerName("_m3c_orig_supportsDevice:");
 	if (!g_orig_mfx_new_scaler)      g_orig_mfx_new_scaler      = sel_registerName("_m3c_orig_newSpatialScalerWithDevice:");
 
@@ -644,6 +743,8 @@ bool m3c_install_with_config(const M3CConfig *cfg) {
 		(void)swizzle_method(ioDev, @selector(newIOCommandQueueWithDescriptor:error:), g_orig_new_io_queue, (IMP)m3c_new_io_queue, "@@:@^@");
 		(void)swizzle_method(ioDev, @selector(newIOFileHandleWithURL:error:), g_orig_new_io_file, (IMP)m3c_new_io_file, "@@:@^@");
 		(void)swizzle_method(ioDev, @selector(newIOFileHandleWithURL:compressionMethod:error:), g_orig_new_io_file_comp, (IMP)m3c_new_io_file_comp, "@@:@q^@");
+		(void)swizzle_method(ioDev, sel_registerName("newIOHandleWithURL:error:"), g_orig_new_io_handle, (IMP)m3c_new_io_handle, "@@:@^@");
+		(void)swizzle_method(ioDev, sel_registerName("newIOHandleWithURL:compressionMethod:error:"), g_orig_new_io_handle_comp, (IMP)m3c_new_io_handle_comp, "@@:@q^@");
 
 		install_compile_options_backfills();
 		hook_late_classes_locked();

@@ -178,8 +178,12 @@ static NSString *const kM3CMetalFXShaderSource = @
 
 static BOOL is_srgb_pixel_format(MTLPixelFormat fmt) {
 	switch (fmt) {
+		case MTLPixelFormatR8Unorm_sRGB:
+		case MTLPixelFormatRG8Unorm_sRGB:
 		case MTLPixelFormatRGBA8Unorm_sRGB:
 		case MTLPixelFormatBGRA8Unorm_sRGB:
+		case MTLPixelFormatBGR10_XR_sRGB:
+		case MTLPixelFormatBGRA10_XR_sRGB:
 			return YES;
 		default:
 			return NO;
@@ -348,10 +352,19 @@ static BOOL is_srgb_pixel_format(MTLPixelFormat fmt) {
 	} else if (_renderPSO != nil) {
 		MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
 		rp.colorAttachments[0].texture = _outputTexture;
-		rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+		rp.colorAttachments[0].loadAction = (outW == _outputTexture.width && outH == _outputTexture.height)
+			? MTLLoadActionDontCare
+			: MTLLoadActionLoad;
 		rp.colorAttachments[0].storeAction = MTLStoreActionStore;
 		id<MTLRenderCommandEncoder> rEnc = [commandBuffer renderCommandEncoderWithDescriptor:rp];
 		rEnc.label = @"M3CSpatialScaler.CatmullRomCAS.Render";
+		if (_fence) {
+			[rEnc waitForFence:_fence beforeStages:MTLRenderStageFragment];
+		}
+		MTLViewport vp = { 0.0, 0.0, (double)outW, (double)outH, 0.0, 1.0 };
+		MTLScissorRect sc = { 0, 0, outW, outH };
+		[rEnc setViewport:vp];
+		[rEnc setScissorRect:sc];
 		[rEnc setRenderPipelineState:_renderPSO];
 		[rEnc setFragmentTexture:_colorTexture atIndex:0];
 		[rEnc setFragmentBytes:&params length:sizeof(params) atIndex:0];

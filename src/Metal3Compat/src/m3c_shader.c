@@ -23,14 +23,14 @@ static const char kAtomicFloatSentinel[] = "_m3c_atomic_float";
 static const char kBfloatSentinel[] = "_m3c_bfloat";
 
 static const char kSnormHelper[] =
-	"static inline metal::float4 _m3c_unpack_snorm4x8_to_float(uint x) {\n"
+	"inline metal::float4 _m3c_unpack_snorm4x8_to_float(uint x) {\n"
 	"  metal::uint4 u = metal::uint4(x & 0xffu, (x >> 8u) & 0xffu, (x >> 16u) & 0xffu, x >> 24u);\n"
 	"  metal::int4 b = metal::int4(u) - metal::int4((u & 0x80u) << 1u);\n"
 	"  return metal::max(metal::float4(b) / 127.0f, -1.0f);\n"
 	"}\n";
 
 static const char kUnormHelper[] =
-	"static inline metal::float4 _m3c_unpack_unorm4x8_to_float(uint x) {\n"
+	"inline metal::float4 _m3c_unpack_unorm4x8_to_float(uint x) {\n"
 	"  metal::uint4 u = metal::uint4(x & 0xffu, (x >> 8u) & 0xffu, (x >> 16u) & 0xffu, x >> 24u);\n"
 	"  return metal::float4(u) / 255.0f;\n"
 	"}\n";
@@ -40,38 +40,38 @@ static const char kUnormHelper[] =
 static const char kAtomicFloatHelper[] =
 	"namespace metal {\n"
 	"struct _m3c_atomic_float { metal::atomic<uint> _bits; };\n"
-	"static inline float atomic_load_explicit(device const _m3c_atomic_float *o, memory_order m) {\n"
+	"inline float atomic_load_explicit(device const _m3c_atomic_float *o, memory_order m) {\n"
 	"  (void)m;\n"
 	"  return as_type<float>(atomic_load_explicit(&const_cast<device _m3c_atomic_float *>(o)->_bits, memory_order_relaxed));\n"
 	"}\n"
-	"static inline float atomic_load_explicit(threadgroup const _m3c_atomic_float *o, memory_order m) {\n"
+	"inline float atomic_load_explicit(threadgroup const _m3c_atomic_float *o, memory_order m) {\n"
 	"  (void)m;\n"
 	"  return as_type<float>(atomic_load_explicit(&const_cast<threadgroup _m3c_atomic_float *>(o)->_bits, memory_order_relaxed));\n"
 	"}\n"
-	"static inline void atomic_store_explicit(device _m3c_atomic_float *o, float v, memory_order m) {\n"
+	"inline void atomic_store_explicit(device _m3c_atomic_float *o, float v, memory_order m) {\n"
 	"  (void)m;\n"
 	"  atomic_store_explicit(&o->_bits, as_type<uint>(v), memory_order_relaxed);\n"
 	"}\n"
-	"static inline void atomic_store_explicit(threadgroup _m3c_atomic_float *o, float v, memory_order m) {\n"
+	"inline void atomic_store_explicit(threadgroup _m3c_atomic_float *o, float v, memory_order m) {\n"
 	"  (void)m;\n"
 	"  atomic_store_explicit(&o->_bits, as_type<uint>(v), memory_order_relaxed);\n"
 	"}\n"
-	"static inline float atomic_exchange_explicit(device _m3c_atomic_float *o, float v, memory_order m) {\n"
+	"inline float atomic_exchange_explicit(device _m3c_atomic_float *o, float v, memory_order m) {\n"
 	"  (void)m;\n"
 	"  return as_type<float>(atomic_exchange_explicit(&o->_bits, as_type<uint>(v), memory_order_relaxed));\n"
 	"}\n"
-	"static inline float atomic_exchange_explicit(threadgroup _m3c_atomic_float *o, float v, memory_order m) {\n"
+	"inline float atomic_exchange_explicit(threadgroup _m3c_atomic_float *o, float v, memory_order m) {\n"
 	"  (void)m;\n"
 	"  return as_type<float>(atomic_exchange_explicit(&o->_bits, as_type<uint>(v), memory_order_relaxed));\n"
 	"}\n"
-	"static inline bool atomic_compare_exchange_weak_explicit(device _m3c_atomic_float *o, thread float *exp, float des, memory_order s, memory_order f) {\n"
+	"inline bool atomic_compare_exchange_weak_explicit(device _m3c_atomic_float *o, thread float *exp, float des, memory_order s, memory_order f) {\n"
 	"  (void)s; (void)f;\n"
 	"  uint eu = as_type<uint>(*exp);\n"
 	"  bool ok = atomic_compare_exchange_weak_explicit(&o->_bits, &eu, as_type<uint>(des), memory_order_relaxed, memory_order_relaxed);\n"
 	"  *exp = as_type<float>(eu);\n"
 	"  return ok;\n"
 	"}\n"
-	"static inline bool atomic_compare_exchange_weak_explicit(threadgroup _m3c_atomic_float *o, thread float *exp, float des, memory_order s, memory_order f) {\n"
+	"inline bool atomic_compare_exchange_weak_explicit(threadgroup _m3c_atomic_float *o, thread float *exp, float des, memory_order s, memory_order f) {\n"
 	"  (void)s; (void)f;\n"
 	"  uint eu = as_type<uint>(*exp);\n"
 	"  bool ok = atomic_compare_exchange_weak_explicit(&o->_bits, &eu, as_type<uint>(des), memory_order_relaxed, memory_order_relaxed);\n"
@@ -79,7 +79,7 @@ static const char kAtomicFloatHelper[] =
 	"  *exp = as_type<float>(eu);\n"
 	"  return ok;\n"
 	"}\n"
-	"static inline float atomic_fetch_add_explicit(device _m3c_atomic_float *o, float v, memory_order m) {\n"
+	"inline float atomic_fetch_add_explicit(device _m3c_atomic_float *o, float v, memory_order m) {\n"
 	"  (void)m;\n"
 	"  while (true) {\n"
 	"    uint old = atomic_load_explicit(&o->_bits, memory_order_relaxed);\n"
@@ -88,7 +88,7 @@ static const char kAtomicFloatHelper[] =
 	"      return as_type<float>(old);\n"
 	"  }\n"
 	"}\n"
-	"static inline float atomic_fetch_add_explicit(threadgroup _m3c_atomic_float *o, float v, memory_order m) {\n"
+	"inline float atomic_fetch_add_explicit(threadgroup _m3c_atomic_float *o, float v, memory_order m) {\n"
 	"  (void)m;\n"
 	"  while (true) {\n"
 	"    uint old = atomic_load_explicit(&o->_bits, memory_order_relaxed);\n"
@@ -97,13 +97,13 @@ static const char kAtomicFloatHelper[] =
 	"      return as_type<float>(old);\n"
 	"  }\n"
 	"}\n"
-	"static inline float atomic_fetch_sub_explicit(device _m3c_atomic_float *o, float v, memory_order m) {\n"
+	"inline float atomic_fetch_sub_explicit(device _m3c_atomic_float *o, float v, memory_order m) {\n"
 	"  return atomic_fetch_add_explicit(o, -v, m);\n"
 	"}\n"
-	"static inline float atomic_fetch_sub_explicit(threadgroup _m3c_atomic_float *o, float v, memory_order m) {\n"
+	"inline float atomic_fetch_sub_explicit(threadgroup _m3c_atomic_float *o, float v, memory_order m) {\n"
 	"  return atomic_fetch_add_explicit(o, -v, m);\n"
 	"}\n"
-	"static inline float atomic_fetch_min_explicit(device _m3c_atomic_float *o, float v, memory_order m) {\n"
+	"inline float atomic_fetch_min_explicit(device _m3c_atomic_float *o, float v, memory_order m) {\n"
 	"  (void)m;\n"
 	"  while (true) {\n"
 	"    uint old = atomic_load_explicit(&o->_bits, memory_order_relaxed);\n"
@@ -114,7 +114,7 @@ static const char kAtomicFloatHelper[] =
 	"    if (atomic_compare_exchange_weak_explicit(&o->_bits, &exp, as_type<uint>(fn), memory_order_relaxed, memory_order_relaxed)) return fo;\n"
 	"  }\n"
 	"}\n"
-	"static inline float atomic_fetch_min_explicit(threadgroup _m3c_atomic_float *o, float v, memory_order m) {\n"
+	"inline float atomic_fetch_min_explicit(threadgroup _m3c_atomic_float *o, float v, memory_order m) {\n"
 	"  (void)m;\n"
 	"  while (true) {\n"
 	"    uint old = atomic_load_explicit(&o->_bits, memory_order_relaxed);\n"
@@ -125,7 +125,7 @@ static const char kAtomicFloatHelper[] =
 	"    if (atomic_compare_exchange_weak_explicit(&o->_bits, &exp, as_type<uint>(fn), memory_order_relaxed, memory_order_relaxed)) return fo;\n"
 	"  }\n"
 	"}\n"
-	"static inline float atomic_fetch_max_explicit(device _m3c_atomic_float *o, float v, memory_order m) {\n"
+	"inline float atomic_fetch_max_explicit(device _m3c_atomic_float *o, float v, memory_order m) {\n"
 	"  (void)m;\n"
 	"  while (true) {\n"
 	"    uint old = atomic_load_explicit(&o->_bits, memory_order_relaxed);\n"
@@ -136,7 +136,7 @@ static const char kAtomicFloatHelper[] =
 	"    if (atomic_compare_exchange_weak_explicit(&o->_bits, &exp, as_type<uint>(fn), memory_order_relaxed, memory_order_relaxed)) return fo;\n"
 	"  }\n"
 	"}\n"
-	"static inline float atomic_fetch_max_explicit(threadgroup _m3c_atomic_float *o, float v, memory_order m) {\n"
+	"inline float atomic_fetch_max_explicit(threadgroup _m3c_atomic_float *o, float v, memory_order m) {\n"
 	"  (void)m;\n"
 	"  while (true) {\n"
 	"    uint old = atomic_load_explicit(&o->_bits, memory_order_relaxed);\n"
@@ -150,10 +150,10 @@ static const char kAtomicFloatHelper[] =
 	"}\n";
 
 // Exact 2-byte IEEE 754 bfloat16 polyfill with round-to-nearest-even conversion
-// plus 2/3/4-lane vector wrappers compatible with Metal 3802 MSL 2.4/3.1 compilers.
+// plus 2/3/4-lane ABI-aligned vector wrappers compatible with Metal 3802 compilers.
 static const char kBfloatHelper[] =
 	"namespace metal {\n"
-	"static inline ushort _m3c_f32_to_bf16(float f) {\n"
+	"inline ushort _m3c_f32_to_bf16(float f) {\n"
 	"  uint u = as_type<uint>(f);\n"
 	"  if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu) != 0u) {\n"
 	"    return ushort((u >> 16u) | 0x0040u);\n"
@@ -161,12 +161,13 @@ static const char kBfloatHelper[] =
 	"  uint lsb = (u >> 16u) & 1u;\n"
 	"  return ushort((u + 0x7fffu + lsb) >> 16u);\n"
 	"}\n"
-	"static inline float _m3c_bf16_to_f32(ushort b) {\n"
+	"inline float _m3c_bf16_to_f32(ushort b) {\n"
 	"  return as_type<float>(uint(b) << 16u);\n"
 	"}\n"
 	"struct _m3c_bfloat {\n"
 	"  ushort _bits;\n"
-	"  _m3c_bfloat() = default;\n"
+	"  _m3c_bfloat() thread = default;\n"
+	"  _m3c_bfloat() threadgroup = default;\n"
 	"  _m3c_bfloat(float f) : _bits(_m3c_f32_to_bf16(f)) {}\n"
 	"  _m3c_bfloat(half h) : _bits(_m3c_f32_to_bf16(float(h))) {}\n"
 	"  _m3c_bfloat(int v) : _bits(_m3c_f32_to_bf16(float(v))) {}\n"
@@ -181,37 +182,72 @@ static const char kBfloatHelper[] =
 	"  thread _m3c_bfloat &operator*=(_m3c_bfloat rhs) thread { _bits = _m3c_f32_to_bf16(float(*this) * float(rhs)); return *this; }\n"
 	"  thread _m3c_bfloat &operator/=(_m3c_bfloat rhs) thread { _bits = _m3c_f32_to_bf16(float(*this) / float(rhs)); return *this; }\n"
 	"};\n"
-	"static inline _m3c_bfloat operator+(_m3c_bfloat a, _m3c_bfloat b) { return _m3c_bfloat(float(a) + float(b)); }\n"
-	"static inline _m3c_bfloat operator-(_m3c_bfloat a, _m3c_bfloat b) { return _m3c_bfloat(float(a) - float(b)); }\n"
-	"static inline _m3c_bfloat operator*(_m3c_bfloat a, _m3c_bfloat b) { return _m3c_bfloat(float(a) * float(b)); }\n"
-	"static inline _m3c_bfloat operator/(_m3c_bfloat a, _m3c_bfloat b) { return _m3c_bfloat(float(a) / float(b)); }\n"
-	"struct _m3c_bfloat2 {\n"
+	"inline _m3c_bfloat operator+(_m3c_bfloat a, _m3c_bfloat b) { return _m3c_bfloat(float(a) + float(b)); }\n"
+	"inline _m3c_bfloat operator-(_m3c_bfloat a, _m3c_bfloat b) { return _m3c_bfloat(float(a) - float(b)); }\n"
+	"inline _m3c_bfloat operator*(_m3c_bfloat a, _m3c_bfloat b) { return _m3c_bfloat(float(a) * float(b)); }\n"
+	"inline _m3c_bfloat operator/(_m3c_bfloat a, _m3c_bfloat b) { return _m3c_bfloat(float(a) / float(b)); }\n"
+	"inline float operator+(_m3c_bfloat a, float b) { return float(a) + b; }\n"
+	"inline float operator+(float a, _m3c_bfloat b) { return a + float(b); }\n"
+	"inline float operator-(_m3c_bfloat a, float b) { return float(a) - b; }\n"
+	"inline float operator-(float a, _m3c_bfloat b) { return a - float(b); }\n"
+	"inline float operator*(_m3c_bfloat a, float b) { return float(a) * b; }\n"
+	"inline float operator*(float a, _m3c_bfloat b) { return a * float(b); }\n"
+	"inline float operator/(_m3c_bfloat a, float b) { return float(a) / b; }\n"
+	"inline float operator/(float a, _m3c_bfloat b) { return a / float(b); }\n"
+	"struct alignas(4) _m3c_bfloat2 {\n"
 	"  _m3c_bfloat x; _m3c_bfloat y;\n"
-	"  _m3c_bfloat2() = default;\n"
+	"  _m3c_bfloat2() thread = default;\n"
+	"  _m3c_bfloat2() threadgroup = default;\n"
+	"  _m3c_bfloat2(_m3c_bfloat s) : x(s), y(s) {}\n"
 	"  _m3c_bfloat2(float s) : x(s), y(s) {}\n"
+	"  _m3c_bfloat2(_m3c_bfloat a, _m3c_bfloat b) : x(a), y(b) {}\n"
 	"  _m3c_bfloat2(float a, float b) : x(a), y(b) {}\n"
 	"  _m3c_bfloat2(float2 v) : x(v.x), y(v.y) {}\n"
 	"  operator float2() const { return float2(float(x), float(y)); }\n"
 	"  operator float2() const device { return float2(float(x), float(y)); }\n"
+	"  operator float2() const constant { return float2(float(x), float(y)); }\n"
+	"  operator float2() const threadgroup { return float2(float(x), float(y)); }\n"
 	"};\n"
-	"struct _m3c_bfloat3 {\n"
+	"struct alignas(8) _m3c_bfloat3 {\n"
 	"  _m3c_bfloat x; _m3c_bfloat y; _m3c_bfloat z;\n"
-	"  _m3c_bfloat3() = default;\n"
+	"  _m3c_bfloat3() thread = default;\n"
+	"  _m3c_bfloat3() threadgroup = default;\n"
+	"  _m3c_bfloat3(_m3c_bfloat s) : x(s), y(s), z(s) {}\n"
 	"  _m3c_bfloat3(float s) : x(s), y(s), z(s) {}\n"
+	"  _m3c_bfloat3(_m3c_bfloat a, _m3c_bfloat b, _m3c_bfloat c) : x(a), y(b), z(c) {}\n"
 	"  _m3c_bfloat3(float a, float b, float c) : x(a), y(b), z(c) {}\n"
 	"  _m3c_bfloat3(float3 v) : x(v.x), y(v.y), z(v.z) {}\n"
 	"  operator float3() const { return float3(float(x), float(y), float(z)); }\n"
 	"  operator float3() const device { return float3(float(x), float(y), float(z)); }\n"
+	"  operator float3() const constant { return float3(float(x), float(y), float(z)); }\n"
+	"  operator float3() const threadgroup { return float3(float(x), float(y), float(z)); }\n"
 	"};\n"
-	"struct _m3c_bfloat4 {\n"
+	"struct alignas(8) _m3c_bfloat4 {\n"
 	"  _m3c_bfloat x; _m3c_bfloat y; _m3c_bfloat z; _m3c_bfloat w;\n"
-	"  _m3c_bfloat4() = default;\n"
+	"  _m3c_bfloat4() thread = default;\n"
+	"  _m3c_bfloat4() threadgroup = default;\n"
+	"  _m3c_bfloat4(_m3c_bfloat s) : x(s), y(s), z(s), w(s) {}\n"
 	"  _m3c_bfloat4(float s) : x(s), y(s), z(s), w(s) {}\n"
+	"  _m3c_bfloat4(_m3c_bfloat a, _m3c_bfloat b, _m3c_bfloat c, _m3c_bfloat d) : x(a), y(b), z(c), w(d) {}\n"
 	"  _m3c_bfloat4(float a, float b, float c, float d) : x(a), y(b), z(c), w(d) {}\n"
 	"  _m3c_bfloat4(float4 v) : x(v.x), y(v.y), z(v.z), w(v.w) {}\n"
 	"  operator float4() const { return float4(float(x), float(y), float(z), float(w)); }\n"
 	"  operator float4() const device { return float4(float(x), float(y), float(z), float(w)); }\n"
+	"  operator float4() const constant { return float4(float(x), float(y), float(z), float(w)); }\n"
+	"  operator float4() const threadgroup { return float4(float(x), float(y), float(z), float(w)); }\n"
 	"};\n"
+	"inline _m3c_bfloat2 operator+(_m3c_bfloat2 a, _m3c_bfloat2 b) { return _m3c_bfloat2(float2(a) + float2(b)); }\n"
+	"inline _m3c_bfloat2 operator-(_m3c_bfloat2 a, _m3c_bfloat2 b) { return _m3c_bfloat2(float2(a) - float2(b)); }\n"
+	"inline _m3c_bfloat2 operator*(_m3c_bfloat2 a, _m3c_bfloat2 b) { return _m3c_bfloat2(float2(a) * float2(b)); }\n"
+	"inline _m3c_bfloat2 operator/(_m3c_bfloat2 a, _m3c_bfloat2 b) { return _m3c_bfloat2(float2(a) / float2(b)); }\n"
+	"inline _m3c_bfloat3 operator+(_m3c_bfloat3 a, _m3c_bfloat3 b) { return _m3c_bfloat3(float3(a) + float3(b)); }\n"
+	"inline _m3c_bfloat3 operator-(_m3c_bfloat3 a, _m3c_bfloat3 b) { return _m3c_bfloat3(float3(a) - float3(b)); }\n"
+	"inline _m3c_bfloat3 operator*(_m3c_bfloat3 a, _m3c_bfloat3 b) { return _m3c_bfloat3(float3(a) * float3(b)); }\n"
+	"inline _m3c_bfloat3 operator/(_m3c_bfloat3 a, _m3c_bfloat3 b) { return _m3c_bfloat3(float3(a) / float3(b)); }\n"
+	"inline _m3c_bfloat4 operator+(_m3c_bfloat4 a, _m3c_bfloat4 b) { return _m3c_bfloat4(float4(a) + float4(b)); }\n"
+	"inline _m3c_bfloat4 operator-(_m3c_bfloat4 a, _m3c_bfloat4 b) { return _m3c_bfloat4(float4(a) - float4(b)); }\n"
+	"inline _m3c_bfloat4 operator*(_m3c_bfloat4 a, _m3c_bfloat4 b) { return _m3c_bfloat4(float4(a) * float4(b)); }\n"
+	"inline _m3c_bfloat4 operator/(_m3c_bfloat4 a, _m3c_bfloat4 b) { return _m3c_bfloat4(float4(a) / float4(b)); }\n"
 	"}\n";
 
 typedef struct StrBuf {
@@ -366,7 +402,21 @@ static bool try_strip_max_threads_block(const char *s, size_t len, size_t idx, S
 	if (close_idx == SIZE_MAX) return false;
 
 	bool has_target = false;
-	for (size_t cur = idx + 2, item_start = cur, depth = 0; cur <= close_idx; ++cur) {
+	for (size_t cur = idx + 2, item_start = cur, depth = 0; cur <= close_idx; ) {
+		if (cur < close_idx) {
+			if (cur + 1 < close_idx && s[cur] == '/' && s[cur + 1] == '/') {
+				cur = skip_line_comment(s, close_idx, cur);
+				continue;
+			}
+			if (cur + 1 < close_idx && s[cur] == '/' && s[cur + 1] == '*') {
+				cur = skip_block_comment(s, close_idx, cur);
+				continue;
+			}
+			if (s[cur] == '"' || s[cur] == '\'') {
+				cur = skip_quoted(s, close_idx, cur, s[cur]);
+				continue;
+			}
+		}
 		bool sep = (cur == close_idx);
 		if (!sep) {
 			if (s[cur] == '(') ++depth;
@@ -377,11 +427,26 @@ static bool try_strip_max_threads_block(const char *s, size_t len, size_t idx, S
 			if (is_max_threads_attr_item(s, item_start, cur)) { has_target = true; break; }
 			item_start = cur + 1;
 		}
+		++cur;
 	}
 	if (!has_target) return false;
 
 	size_t kept = 0;
-	for (size_t cur = idx + 2, item_start = cur, depth = 0; cur <= close_idx; ++cur) {
+	for (size_t cur = idx + 2, item_start = cur, depth = 0; cur <= close_idx; ) {
+		if (cur < close_idx) {
+			if (cur + 1 < close_idx && s[cur] == '/' && s[cur + 1] == '/') {
+				cur = skip_line_comment(s, close_idx, cur);
+				continue;
+			}
+			if (cur + 1 < close_idx && s[cur] == '/' && s[cur + 1] == '*') {
+				cur = skip_block_comment(s, close_idx, cur);
+				continue;
+			}
+			if (s[cur] == '"' || s[cur] == '\'') {
+				cur = skip_quoted(s, close_idx, cur, s[cur]);
+				continue;
+			}
+		}
 		bool sep = (cur == close_idx);
 		if (!sep) {
 			if (s[cur] == '(') ++depth;
@@ -399,6 +464,7 @@ static bool try_strip_max_threads_block(const char *s, size_t len, size_t idx, S
 			}
 			item_start = cur + 1;
 		}
+		++cur;
 	}
 	if (kept > 0) {
 		(void)sb_append_mem(sb, "]]", 2);

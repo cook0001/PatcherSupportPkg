@@ -45,9 +45,12 @@ bool m3c_is_system_framework_caller(const char *image_path) {
 	if (image_path == NULL || image_path[0] == '\0')
 		return true; // Fail closed when caller cannot be resolved.
 
-	// Any binary under /System/Library/ or /usr/lib/ is a system framework/driver
-	// and must always observe true native GPU family capabilities.
+	// Any binary under /System/Library/, a macOS Cryptex System/Library/, or
+	// /usr/lib/ is a system framework/driver and must always observe true native
+	// GPU family capabilities.
 	if (starts_with(image_path, "/System/Library/") ||
+	    starts_with(image_path, "/System/Cryptexes/OS/System/Library/") ||
+	    starts_with(image_path, "/System/Volumes/Preboot/Cryptexes/OS/System/Library/") ||
 	    starts_with(image_path, "/usr/lib/")) {
 		return true;
 	}
