@@ -404,7 +404,11 @@ static bool decode_chunk_for_method(
 						result = decoded;
 						return;
 					}
-					[decoded setLength:0];
+					// Recognized 0xbadc0fee container failed (corrupt, OOB, or over budget):
+					// do not fall through to headerless raw-stream decoding (e.g. LZ4_RAW).
+					free(raw);
+					localErr = m3c_io_error(MTLIOErrorInternal, @"Corrupt or oversized compressed MTLIO container");
+					return;
 				}
 			}
 		}
@@ -504,7 +508,8 @@ typedef NS_ENUM(NSInteger, M3CIOOpKind) {
                   concurrency:(dispatch_semaphore_t)inFlightSem;
 @end
 
-static NSUInteger m3c_pixel_format_block_height(MTLPixelFormat fmt) {
+static void m3c_pixel_format_block_size(MTLPixelFormat fmt, NSUInteger *outW, NSUInteger *outH) {
+	NSUInteger w = 1, h = 1;
 	switch (fmt) {
 		case MTLPixelFormatBC1_RGBA:
 		case MTLPixelFormatBC1_RGBA_sRGB:
@@ -533,69 +538,80 @@ static NSUInteger m3c_pixel_format_block_height(MTLPixelFormat fmt) {
 		case MTLPixelFormatASTC_4x4_sRGB:
 		case MTLPixelFormatASTC_4x4_LDR:
 		case MTLPixelFormatASTC_4x4_HDR:
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+		case MTLPixelFormatPVRTC_RGB_4BPP:
+		case MTLPixelFormatPVRTC_RGB_4BPP_sRGB:
+		case MTLPixelFormatPVRTC_RGBA_4BPP:
+		case MTLPixelFormatPVRTC_RGBA_4BPP_sRGB:
+			w = 4; h = 4; break;
+		case MTLPixelFormatPVRTC_RGB_2BPP:
+		case MTLPixelFormatPVRTC_RGB_2BPP_sRGB:
+		case MTLPixelFormatPVRTC_RGBA_2BPP:
+		case MTLPixelFormatPVRTC_RGBA_2BPP_sRGB:
+#pragma clang diagnostic pop
+			w = 8; h = 4; break;
 		case MTLPixelFormatASTC_5x4_sRGB:
 		case MTLPixelFormatASTC_5x4_LDR:
 		case MTLPixelFormatASTC_5x4_HDR:
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-		case MTLPixelFormatPVRTC_RGB_2BPP:
-		case MTLPixelFormatPVRTC_RGB_2BPP_sRGB:
-		case MTLPixelFormatPVRTC_RGB_4BPP:
-		case MTLPixelFormatPVRTC_RGB_4BPP_sRGB:
-		case MTLPixelFormatPVRTC_RGBA_2BPP:
-		case MTLPixelFormatPVRTC_RGBA_2BPP_sRGB:
-		case MTLPixelFormatPVRTC_RGBA_4BPP:
-		case MTLPixelFormatPVRTC_RGBA_4BPP_sRGB:
-#pragma clang diagnostic pop
-			return 4;
+			w = 5; h = 4; break;
 		case MTLPixelFormatASTC_5x5_sRGB:
 		case MTLPixelFormatASTC_5x5_LDR:
 		case MTLPixelFormatASTC_5x5_HDR:
+			w = 5; h = 5; break;
 		case MTLPixelFormatASTC_6x5_sRGB:
 		case MTLPixelFormatASTC_6x5_LDR:
 		case MTLPixelFormatASTC_6x5_HDR:
+			w = 6; h = 5; break;
 		case MTLPixelFormatASTC_8x5_sRGB:
 		case MTLPixelFormatASTC_8x5_LDR:
 		case MTLPixelFormatASTC_8x5_HDR:
+			w = 8; h = 5; break;
 		case MTLPixelFormatASTC_10x5_sRGB:
 		case MTLPixelFormatASTC_10x5_LDR:
 		case MTLPixelFormatASTC_10x5_HDR:
-			return 5;
+			w = 10; h = 5; break;
 		case MTLPixelFormatASTC_6x6_sRGB:
 		case MTLPixelFormatASTC_6x6_LDR:
 		case MTLPixelFormatASTC_6x6_HDR:
+			w = 6; h = 6; break;
 		case MTLPixelFormatASTC_8x6_sRGB:
 		case MTLPixelFormatASTC_8x6_LDR:
 		case MTLPixelFormatASTC_8x6_HDR:
+			w = 8; h = 6; break;
 		case MTLPixelFormatASTC_10x6_sRGB:
 		case MTLPixelFormatASTC_10x6_LDR:
 		case MTLPixelFormatASTC_10x6_HDR:
-			return 6;
+			w = 10; h = 6; break;
 		case MTLPixelFormatASTC_8x8_sRGB:
 		case MTLPixelFormatASTC_8x8_LDR:
 		case MTLPixelFormatASTC_8x8_HDR:
+			w = 8; h = 8; break;
 		case MTLPixelFormatASTC_10x8_sRGB:
 		case MTLPixelFormatASTC_10x8_LDR:
 		case MTLPixelFormatASTC_10x8_HDR:
-			return 8;
+			w = 10; h = 8; break;
 		case MTLPixelFormatASTC_10x10_sRGB:
 		case MTLPixelFormatASTC_10x10_LDR:
 		case MTLPixelFormatASTC_10x10_HDR:
+			w = 10; h = 10; break;
 		case MTLPixelFormatASTC_12x10_sRGB:
 		case MTLPixelFormatASTC_12x10_LDR:
 		case MTLPixelFormatASTC_12x10_HDR:
-			return 10;
+			w = 12; h = 10; break;
 		case MTLPixelFormatASTC_12x12_sRGB:
 		case MTLPixelFormatASTC_12x12_LDR:
 		case MTLPixelFormatASTC_12x12_HDR:
-			return 12;
+			w = 12; h = 12; break;
 		default:
-			return 1;
+			break;
 	}
+	if (outW) *outW = w;
+	if (outH) *outH = h;
 }
 
 static bool m3c_extent_valid(NSUInteger origin, NSUInteger size, NSUInteger base, NSUInteger level, NSUInteger block) {
-	NSUInteger limit = MAX(base >> level, (NSUInteger)1);
+	NSUInteger limit = (level < 64) ? MAX(base >> level, (NSUInteger)1) : 1;
 	limit = (limit + block - 1) / block * block; // Compressed blocks may overhang small mips.
 	return origin <= limit && size <= limit - origin;
 }
@@ -607,12 +623,15 @@ static bool m3c_texture_region_valid(
 	NSUInteger level,
 	MTLOrigin origin,
 	MTLSize size,
-	NSUInteger block
+	NSUInteger blockW,
+	NSUInteger blockH
 ) {
 	const bool cube = tex.textureType == MTLTextureTypeCube || tex.textureType == MTLTextureTypeCubeArray;
-	if (level >= tex.mipmapLevelCount || slice >= tex.arrayLength * (cube ? 6 : 1)) return false;
-	return m3c_extent_valid(origin.x, size.width, tex.width, level, block) &&
-	       m3c_extent_valid(origin.y, size.height, tex.height, level, block) &&
+	if (level >= tex.mipmapLevelCount) return false;
+	if (cube && tex.arrayLength > NSUIntegerMax / 6) return false;
+	if (slice >= tex.arrayLength * (cube ? 6 : 1)) return false;
+	return m3c_extent_valid(origin.x, size.width, tex.width, level, blockW) &&
+	       m3c_extent_valid(origin.y, size.height, tex.height, level, blockH) &&
 	       m3c_extent_valid(origin.z, size.depth, tex.depth, level, 1);
 }
 
@@ -975,8 +994,9 @@ sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
 					finalError = m3c_io_error(MTLIOErrorInternal, @"Invalid handle or destination MTLTexture");
 					break;
 				}
-				NSUInteger blockH = m3c_pixel_format_block_height(op.texture.pixelFormat);
-				if (!m3c_texture_region_valid(op.texture, op.slice, op.level, op.dstOrigin, op.texSize, blockH)) {
+				NSUInteger blockW = 1, blockH = 1;
+				m3c_pixel_format_block_size(op.texture.pixelFormat, &blockW, &blockH);
+				if (!m3c_texture_region_valid(op.texture, op.slice, op.level, op.dstOrigin, op.texSize, blockW, blockH)) {
 					finalStatus = MTLIOStatusError;
 					finalError = m3c_io_error(MTLIOErrorInternal, @"loadTexture region exceeds destination MTLTexture bounds");
 					break;
