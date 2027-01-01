@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 typedef BOOL (*SupportsFamilyIMP)(id, SEL, long);
@@ -372,6 +373,44 @@ int main(void) {
 	[qOther release];
 
 	unlink(tmpPath.UTF8String);
+
+	// 5. M3CIOFileHandle security regressions:
+	//    - Opening a FIFO must fail immediately (O_NONBLOCK) with MTLIOErrorURLInvalid.
+	//    - A corrupt 0xbadc0fee LZ4 container must fail instead of falling through to raw LZ4_RAW.
+	NSString *fifoPath = [NSString stringWithFormat:@"/tmp/m3c_test_fifo_%d", getpid()];
+	unlink(fifoPath.UTF8String);
+	assert(mkfifo(fifoPath.UTF8String, 0600) == 0);
+	err = nil;
+	M3CIOFileHandle *fifoFH = [[M3CIOFileHandle alloc] initWithURL:[NSURL fileURLWithPath:fifoPath]
+	                                                    compressed:NO
+	                                             compressionMethod:MTLIOCompressionMethodLZFSE
+	                                                         error:&err];
+	assert(fifoFH == nil && err != nil && err.code == MTLIOErrorURLInvalid);
+	unlink(fifoPath.UTF8String);
+
+	NSString *badContPath = [NSString stringWithFormat:@"/tmp/m3c_test_badcont_%d.bin", getpid()];
+	uint8_t badCont[48] = {0};
+	uint32_t badMagic = 0xbadc0feeU;
+	uint64_t badChunkSz = 4096ULL, badNumChunks = 1ULL;
+	uint64_t badFlags = 0ULL, badOff = 999999ULL, badLen = 64ULL; // OOB chunk offset
+	memcpy(badCont + 0, &badMagic, 4);
+	memcpy(badCont + 8, &badChunkSz, 8);
+	memcpy(badCont + 16, &badNumChunks, 8);
+	memcpy(badCont + 24, &badFlags, 8);
+	memcpy(badCont + 32, &badOff, 8);
+	memcpy(badCont + 40, &badLen, 8);
+	assert([[NSData dataWithBytes:badCont length:sizeof(badCont)] writeToFile:badContPath atomically:YES]);
+	M3CIOFileHandle *badFH = [[M3CIOFileHandle alloc] initWithURL:[NSURL fileURLWithPath:badContPath]
+	                                                   compressed:YES
+	                                            compressionMethod:MTLIOCompressionMethodLZ4
+	                                                        error:&err];
+	assert(badFH != nil);
+	uint8_t outByte = 0;
+	err = nil;
+	assert([badFH readBytes:&outByte length:1 atOffset:0 error:&err] == NO && err != nil);
+	[badFH release];
+	unlink(badContPath.UTF8String);
+
 	[ioDesc release];
 	[g_last_lib_source release];
 	[g_last_lib_options release];

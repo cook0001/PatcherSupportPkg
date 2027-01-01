@@ -40,6 +40,24 @@ static bool pread_exact(int fd, uint8_t *dst, size_t len, uint64_t offset) {
 	return true;
 }
 
+// Compressed files are untrusted input: a few KB can expand to many GB, and container
+// chunks may overlap. All chunks of one file share this budget of decoded bytes.
+static uint64_t m3c_decode_budget(void) {
+	return (uint64_t)NSProcessInfo.processInfo.physicalMemory / 2;
+}
+
+static bool budget_take(atomic_uint_fast64_t *budget, uint64_t n) {
+	uint_fast64_t left = atomic_load_explicit(budget, memory_order_relaxed);
+	do {
+		if (n > left) return false;
+	} while (!atomic_compare_exchange_weak_explicit(budget, &left, left - n, memory_order_relaxed, memory_order_relaxed));
+	return true;
+}
+
+static void budget_refund(atomic_uint_fast64_t *budget, uint64_t n) {
+	atomic_fetch_add_explicit(budget, n, memory_order_relaxed);
+}
+
 static compression_algorithm m3c_compression_algo(MTLIOCompressionMethod method) {
 	switch (method) {
 		case MTLIOCompressionMethodZlib:     return COMPRESSION_ZLIB;
@@ -89,7 +107,8 @@ static compression_algorithm m3c_compression_algo(MTLIOCompressionMethod method)
 		return nil;
 	}
 
-	int fd = open(url.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
+	// O_NONBLOCK: opening a FIFO must not hang before the S_ISREG check below.
+	int fd = open(url.fileSystemRepresentation, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
 	if (fd < 0) {
 		if (error) {
 			*error = m3c_io_error(
@@ -119,7 +138,7 @@ static compression_algorithm m3c_compression_algo(MTLIOCompressionMethod method)
 	}
 }
 
-static bool decode_stream_chunk(const uint8_t *src, size_t srcLen, compression_algorithm algo, NSMutableData *dst) {
+static bool decode_stream_chunk(const uint8_t *src, size_t srcLen, compression_algorithm algo, atomic_uint_fast64_t *budget, NSMutableData *dst) {
 	compression_stream stream;
 	if (compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, algo) != COMPRESSION_STATUS_OK)
 		return false;
@@ -133,6 +152,10 @@ static bool decode_stream_chunk(const uint8_t *src, size_t srcLen, compression_a
 		compression_status st = compression_stream_process(&stream, COMPRESSION_STREAM_FINALIZE);
 		size_t produced = sizeof(scratch) - stream.dst_size;
 		if (produced > 0) {
+			if (!budget_take(budget, produced)) {
+				ok = false;
+				break;
+			}
 			[dst appendBytes:scratch length:produced];
 		}
 		if (st == COMPRESSION_STATUS_END)
@@ -146,7 +169,7 @@ static bool decode_stream_chunk(const uint8_t *src, size_t srcLen, compression_a
 	return ok;
 }
 
-static bool decode_lz4_raw_buffer(const uint8_t *src, size_t srcLen, uint64_t hintOutSize, NSMutableData *dst) {
+static bool decode_lz4_raw_buffer(const uint8_t *src, size_t srcLen, uint64_t hintOutSize, atomic_uint_fast64_t *budget, NSMutableData *dst) {
 	// Apple's Compression.framework only supports COMPRESSION_LZ4_RAW via
 	// compression_decode_buffer (not compression_stream_init). Allocate +1 byte
 	// beyond hintOutSize so outLen < cap reliably detects truncation.
@@ -166,6 +189,10 @@ static bool decode_lz4_raw_buffer(const uint8_t *src, size_t srcLen, uint64_t hi
 		if (!buf) return false;
 		size_t outLen = compression_decode_buffer(buf, cap, src, srcLen, NULL, COMPRESSION_LZ4_RAW);
 		if (outLen > 0 && outLen < cap) {
+			if (!budget_take(budget, outLen)) {
+				free(buf);
+				return false;
+			}
 			[dst appendBytes:buf length:outLen];
 			free(buf);
 			return true;
@@ -183,6 +210,7 @@ static bool decode_chunk_for_method(
 	size_t srcLen,
 	MTLIOCompressionMethod method,
 	uint64_t hintOutSize,
+	atomic_uint_fast64_t *budget,
 	NSMutableData *dst
 ) {
 	if (method == MTLIOCompressionMethodLZ4) {
@@ -191,23 +219,26 @@ static bool decode_chunk_for_method(
 		const bool hasBv41 = (srcLen >= 4 && memcmp(src, "bv41", 4) == 0);
 		if (hasBv41) {
 			NSUInteger mark = dst.length;
-			if (decode_stream_chunk(src, srcLen, COMPRESSION_LZ4, dst))
+			if (decode_stream_chunk(src, srcLen, COMPRESSION_LZ4, budget, dst))
 				return true;
+			budget_refund(budget, dst.length - mark);
 			[dst setLength:mark];
 		}
-		if (decode_lz4_raw_buffer(src, srcLen, hintOutSize, dst))
+		if (decode_lz4_raw_buffer(src, srcLen, hintOutSize, budget, dst))
 			return true;
 		if (!hasBv41) {
 			NSUInteger mark = dst.length;
-			if (decode_stream_chunk(src, srcLen, COMPRESSION_LZ4, dst))
+			if (decode_stream_chunk(src, srcLen, COMPRESSION_LZ4, budget, dst))
 				return true;
+			budget_refund(budget, dst.length - mark);
 			[dst setLength:mark];
 		}
 		return false;
 	}
 	NSUInteger mark = dst.length;
-	if (decode_stream_chunk(src, srcLen, m3c_compression_algo(method), dst))
+	if (decode_stream_chunk(src, srcLen, m3c_compression_algo(method), budget, dst))
 		return true;
+	budget_refund(budget, dst.length - mark);
 	[dst setLength:mark];
 	return false;
 }
@@ -241,6 +272,7 @@ static bool decode_chunk_for_method(
 		}
 
 		NSMutableData *decoded = [NSMutableData data];
+		__block atomic_uint_fast64_t budget = m3c_decode_budget();
 
 		// Check for Apple's MTLIOCompressionContext container:
 		//   Header (24 B): u32 magic (0xbadc0fee), u32 flags, u64 chunkSize, u64 numChunks
@@ -281,6 +313,10 @@ static bool decode_chunk_for_method(
 									return;
 								}
 								if (cFlags == 0) {
+									if (!budget_take(&budget, cLen)) {
+										atomic_store_explicit(&anyFail, true, memory_order_release);
+										return;
+									}
 									void *copy = malloc((size_t)(cLen > 0 ? cLen : 1));
 									if (!copy) {
 										atomic_store_explicit(&anyFail, true, memory_order_release);
@@ -292,7 +328,7 @@ static bool decode_chunk_for_method(
 								} else {
 									@autoreleasepool {
 										NSMutableData *local = [NSMutableData dataWithCapacity:(NSUInteger)(chunkSize > 0 && chunkSize <= 16ULL * 1024ULL * 1024ULL ? chunkSize : 4096ULL)];
-										if (!decode_chunk_for_method(raw + cOff, (size_t)cLen, method, chunkSize, local)) {
+										if (!decode_chunk_for_method(raw + cOff, (size_t)cLen, method, chunkSize, &budget, local)) {
 											atomic_store_explicit(&anyFail, true, memory_order_release);
 											return;
 										}
@@ -327,6 +363,9 @@ static bool decode_chunk_for_method(
 											memcpy(dstBytes + cursor, parts[c], partLens[c]);
 											cursor += partLens[c];
 										}
+										// Release early so peak memory stays near the decoded size.
+										free(parts[c]);
+										parts[c] = NULL;
 									}
 								}
 							}
@@ -348,8 +387,12 @@ static bool decode_chunk_for_method(
 								break;
 							}
 							if (cFlags == 0) {
+								if (!budget_take(&budget, cLen)) {
+									allOk = false;
+									break;
+								}
 								[decoded appendBytes:raw + cOff length:(size_t)cLen];
-							} else if (!decode_chunk_for_method(raw + cOff, (size_t)cLen, self->_method, chunkSize, decoded)) {
+							} else if (!decode_chunk_for_method(raw + cOff, (size_t)cLen, self->_method, chunkSize, &budget, decoded)) {
 								allOk = false;
 								break;
 							}
@@ -361,13 +404,18 @@ static bool decode_chunk_for_method(
 						result = decoded;
 						return;
 					}
-					[decoded setLength:0];
+					// Recognized 0xbadc0fee container failed (corrupt, OOB, or over budget):
+					// do not fall through to headerless raw-stream decoding (e.g. LZ4_RAW).
+					free(raw);
+					localErr = m3c_io_error(MTLIOErrorInternal, @"Corrupt or oversized compressed MTLIO container");
+					return;
 				}
 			}
 		}
 
 		// Fallback: raw Compression.framework stream.
-		if (decode_chunk_for_method(raw, (size_t)self->_fileSize, self->_method, 0, decoded) && decoded.length > 0) {
+		atomic_store_explicit(&budget, m3c_decode_budget(), memory_order_relaxed);
+		if (decode_chunk_for_method(raw, (size_t)self->_fileSize, self->_method, 0, &budget, decoded) && decoded.length > 0) {
 			free(raw);
 			self->_decodedData = decoded;
 			result = decoded;
@@ -460,7 +508,8 @@ typedef NS_ENUM(NSInteger, M3CIOOpKind) {
                   concurrency:(dispatch_semaphore_t)inFlightSem;
 @end
 
-static NSUInteger m3c_pixel_format_block_height(MTLPixelFormat fmt) {
+static void m3c_pixel_format_block_size(MTLPixelFormat fmt, NSUInteger *outW, NSUInteger *outH) {
+	NSUInteger w = 1, h = 1;
 	switch (fmt) {
 		case MTLPixelFormatBC1_RGBA:
 		case MTLPixelFormatBC1_RGBA_sRGB:
@@ -489,65 +538,101 @@ static NSUInteger m3c_pixel_format_block_height(MTLPixelFormat fmt) {
 		case MTLPixelFormatASTC_4x4_sRGB:
 		case MTLPixelFormatASTC_4x4_LDR:
 		case MTLPixelFormatASTC_4x4_HDR:
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+		case MTLPixelFormatPVRTC_RGB_4BPP:
+		case MTLPixelFormatPVRTC_RGB_4BPP_sRGB:
+		case MTLPixelFormatPVRTC_RGBA_4BPP:
+		case MTLPixelFormatPVRTC_RGBA_4BPP_sRGB:
+			w = 4; h = 4; break;
+		case MTLPixelFormatPVRTC_RGB_2BPP:
+		case MTLPixelFormatPVRTC_RGB_2BPP_sRGB:
+		case MTLPixelFormatPVRTC_RGBA_2BPP:
+		case MTLPixelFormatPVRTC_RGBA_2BPP_sRGB:
+#pragma clang diagnostic pop
+			w = 8; h = 4; break;
 		case MTLPixelFormatASTC_5x4_sRGB:
 		case MTLPixelFormatASTC_5x4_LDR:
 		case MTLPixelFormatASTC_5x4_HDR:
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-		case MTLPixelFormatPVRTC_RGB_2BPP:
-		case MTLPixelFormatPVRTC_RGB_2BPP_sRGB:
-		case MTLPixelFormatPVRTC_RGB_4BPP:
-		case MTLPixelFormatPVRTC_RGB_4BPP_sRGB:
-		case MTLPixelFormatPVRTC_RGBA_2BPP:
-		case MTLPixelFormatPVRTC_RGBA_2BPP_sRGB:
-		case MTLPixelFormatPVRTC_RGBA_4BPP:
-		case MTLPixelFormatPVRTC_RGBA_4BPP_sRGB:
-#pragma clang diagnostic pop
-			return 4;
+			w = 5; h = 4; break;
 		case MTLPixelFormatASTC_5x5_sRGB:
 		case MTLPixelFormatASTC_5x5_LDR:
 		case MTLPixelFormatASTC_5x5_HDR:
+			w = 5; h = 5; break;
 		case MTLPixelFormatASTC_6x5_sRGB:
 		case MTLPixelFormatASTC_6x5_LDR:
 		case MTLPixelFormatASTC_6x5_HDR:
+			w = 6; h = 5; break;
 		case MTLPixelFormatASTC_8x5_sRGB:
 		case MTLPixelFormatASTC_8x5_LDR:
 		case MTLPixelFormatASTC_8x5_HDR:
+			w = 8; h = 5; break;
 		case MTLPixelFormatASTC_10x5_sRGB:
 		case MTLPixelFormatASTC_10x5_LDR:
 		case MTLPixelFormatASTC_10x5_HDR:
-			return 5;
+			w = 10; h = 5; break;
 		case MTLPixelFormatASTC_6x6_sRGB:
 		case MTLPixelFormatASTC_6x6_LDR:
 		case MTLPixelFormatASTC_6x6_HDR:
+			w = 6; h = 6; break;
 		case MTLPixelFormatASTC_8x6_sRGB:
 		case MTLPixelFormatASTC_8x6_LDR:
 		case MTLPixelFormatASTC_8x6_HDR:
+			w = 8; h = 6; break;
 		case MTLPixelFormatASTC_10x6_sRGB:
 		case MTLPixelFormatASTC_10x6_LDR:
 		case MTLPixelFormatASTC_10x6_HDR:
-			return 6;
+			w = 10; h = 6; break;
 		case MTLPixelFormatASTC_8x8_sRGB:
 		case MTLPixelFormatASTC_8x8_LDR:
 		case MTLPixelFormatASTC_8x8_HDR:
+			w = 8; h = 8; break;
 		case MTLPixelFormatASTC_10x8_sRGB:
 		case MTLPixelFormatASTC_10x8_LDR:
 		case MTLPixelFormatASTC_10x8_HDR:
-			return 8;
+			w = 10; h = 8; break;
 		case MTLPixelFormatASTC_10x10_sRGB:
 		case MTLPixelFormatASTC_10x10_LDR:
 		case MTLPixelFormatASTC_10x10_HDR:
+			w = 10; h = 10; break;
 		case MTLPixelFormatASTC_12x10_sRGB:
 		case MTLPixelFormatASTC_12x10_LDR:
 		case MTLPixelFormatASTC_12x10_HDR:
-			return 10;
+			w = 12; h = 10; break;
 		case MTLPixelFormatASTC_12x12_sRGB:
 		case MTLPixelFormatASTC_12x12_LDR:
 		case MTLPixelFormatASTC_12x12_HDR:
-			return 12;
+			w = 12; h = 12; break;
 		default:
-			return 1;
+			break;
 	}
+	if (outW) *outW = w;
+	if (outH) *outH = h;
+}
+
+static bool m3c_extent_valid(NSUInteger origin, NSUInteger size, NSUInteger base, NSUInteger level, NSUInteger block) {
+	NSUInteger limit = (level < 64) ? MAX(base >> level, (NSUInteger)1) : 1;
+	limit = (limit + block - 1) / block * block; // Compressed blocks may overhang small mips.
+	return origin <= limit && size <= limit - origin;
+}
+
+// Metal only checks blit regions when the validation layer is on.
+static bool m3c_texture_region_valid(
+	id<MTLTexture> tex,
+	NSUInteger slice,
+	NSUInteger level,
+	MTLOrigin origin,
+	MTLSize size,
+	NSUInteger blockW,
+	NSUInteger blockH
+) {
+	const bool cube = tex.textureType == MTLTextureTypeCube || tex.textureType == MTLTextureTypeCubeArray;
+	if (level >= tex.mipmapLevelCount) return false;
+	if (cube && tex.arrayLength > NSUIntegerMax / 6) return false;
+	if (slice >= tex.arrayLength * (cube ? 6 : 1)) return false;
+	return m3c_extent_valid(origin.x, size.width, tex.width, level, blockW) &&
+	       m3c_extent_valid(origin.y, size.height, tex.height, level, blockH) &&
+	       m3c_extent_valid(origin.z, size.depth, tex.depth, level, 1);
 }
 
 @implementation M3CIOCommandBuffer {
@@ -623,8 +708,12 @@ static NSUInteger m3c_pixel_format_block_height(MTLPixelFormat fmt) {
 }
 
 - (void)appendOp:(M3CIOOp *)op {
-	if (atomic_load_explicit(&_committed, memory_order_acquire)) return;
-	[_ops addObject:op];
+	// Same lock as commit: once committed, executeAllOps iterates _ops on another thread.
+	pthread_mutex_lock(&_lock);
+	if (!atomic_load_explicit(&_committed, memory_order_acquire)) {
+		[_ops addObject:op];
+	}
+	pthread_mutex_unlock(&_lock);
 }
 
 - (void)loadBytes:(void *)pointer
@@ -731,7 +820,8 @@ sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
 - (id<MTLBuffer>)acquireStagingBuffer:(NSUInteger)size outScratch:(id<MTLIOScratchBuffer> __strong *)outScratch {
 	if (_scratchAllocator) {
 		id<MTLIOScratchBuffer> sb = [_scratchAllocator newScratchBufferWithMinimumSize:size];
-		if (!sb || !sb.buffer) return nil;
+		// The allocator is caller-supplied; a short buffer would overflow in readBytes:.
+		if (!sb || !sb.buffer || sb.buffer.length < size) return nil;
 		if (outScratch) *outScratch = sb;
 		return sb.buffer;
 	}
@@ -904,22 +994,32 @@ sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
 					finalError = m3c_io_error(MTLIOErrorInternal, @"Invalid handle or destination MTLTexture");
 					break;
 				}
-				NSUInteger sliceBytes = 0;
-				if (op.bytesPerImage > 0) {
-					sliceBytes = op.bytesPerImage;
-				} else {
-					NSUInteger blockH = m3c_pixel_format_block_height(op.texture.pixelFormat);
-					NSUInteger rowCount = (op.texSize.height == 0)
-						? 0
-						: ((op.texSize.height - 1) / blockH + 1);
-					if (rowCount > 0 && op.bytesPerRow > NSUIntegerMax / rowCount) {
-						finalStatus = MTLIOStatusError;
-						finalError = m3c_io_error(MTLIOErrorInternal, @"loadTexture byte count overflow");
-						break;
-					}
-					sliceBytes = op.bytesPerRow * rowCount;
+				NSUInteger blockW = 1, blockH = 1;
+				m3c_pixel_format_block_size(op.texture.pixelFormat, &blockW, &blockH);
+				if (!m3c_texture_region_valid(op.texture, op.slice, op.level, op.dstOrigin, op.texSize, blockW, blockH)) {
+					finalStatus = MTLIOStatusError;
+					finalError = m3c_io_error(MTLIOErrorInternal, @"loadTexture region exceeds destination MTLTexture bounds");
+					break;
+				}
+				NSUInteger rowCount = (op.texSize.height == 0)
+					? 0
+					: ((op.texSize.height - 1) / blockH + 1);
+				if (rowCount > 0 && op.bytesPerRow > NSUIntegerMax / rowCount) {
+					finalStatus = MTLIOStatusError;
+					finalError = m3c_io_error(MTLIOErrorInternal, @"loadTexture byte count overflow");
+					break;
 				}
 				NSUInteger depth = op.texSize.depth > 0 ? op.texSize.depth : 1;
+				// The blit reads bytesPerRow * rowCount per slice, so a smaller bytesPerImage
+				// would make the GPU read past the end of the staging buffer.
+				NSUInteger sliceBytes = op.bytesPerRow * rowCount;
+				if (op.bytesPerImage > sliceBytes) {
+					sliceBytes = op.bytesPerImage;
+				} else if (op.bytesPerImage > 0 && op.bytesPerImage < sliceBytes && depth > 1) {
+					finalStatus = MTLIOStatusError;
+					finalError = m3c_io_error(MTLIOErrorInternal, @"loadTexture sourceBytesPerImage is too small");
+					break;
+				}
 				if (sliceBytes > NSUIntegerMax / depth) {
 					finalStatus = MTLIOStatusError;
 					finalError = m3c_io_error(MTLIOErrorInternal, @"loadTexture total byte count overflow");
@@ -998,10 +1098,10 @@ sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
 }
 
 - (void)commit {
-	BOOL expected = NO;
-	if (!atomic_compare_exchange_strong_explicit(&_committed, &expected, YES, memory_order_acq_rel, memory_order_acquire)) {
-		return;
-	}
+	pthread_mutex_lock(&_lock);
+	BOOL alreadyCommitted = atomic_exchange_explicit(&_committed, YES, memory_order_acq_rel);
+	pthread_mutex_unlock(&_lock);
+	if (alreadyCommitted) return;
 
 	dispatch_async(_dq, ^{
 		@autoreleasepool {
