@@ -74,7 +74,13 @@ enum {
 	kNativeIOUnknown = 0,
 	kNativeIOAvailable = 1,
 	kNativeIOUseSW = 2,
+	kM3CDeviceIOCacheSize = 16,
 };
+
+typedef struct M3CDeviceIOEntry {
+	uint64_t key;
+	int state;
+} M3CDeviceIOEntry;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_bool g_installed = false;
@@ -86,6 +92,7 @@ static atomic_uint_fast64_t g_shaders_rewritten = 0;
 static atomic_uint_fast64_t g_options_sanitized = 0;
 static atomic_uint_fast64_t g_sw_io_queues = 0;
 static atomic_uint_fast64_t g_sw_metalfx_scalers = 0;
+static atomic_uint_fast64_t g_icb_guarded = 0;
 
 static atomic_uint_fast64_t g_unload_epoch = 1;
 static atomic_uint_fast64_t g_caller_cache[kM3CCallerCacheSize];
@@ -93,7 +100,8 @@ static DyldImagePathFn g_dyld_image_path_fn = NULL;
 static dispatch_once_t g_dyld_once;
 
 static atomic_bool g_nv_fs_hooked = false;
-static atomic_int g_native_io_state = kNativeIOUnknown;
+static M3CDeviceIOEntry g_device_io_cache[kM3CDeviceIOCacheSize];
+static size_t g_device_io_cache_count = 0;
 static atomic_uintptr_t g_orig_supports_family_imp = 0;
 static atomic_uintptr_t g_orig_base_fs_imp = 0;
 static atomic_uintptr_t g_orig_nv_fs_imp = 0;
@@ -106,6 +114,7 @@ static SEL g_orig_new_io_file = NULL;
 static SEL g_orig_new_io_file_comp = NULL;
 static SEL g_orig_new_io_handle = NULL;
 static SEL g_orig_new_io_handle_comp = NULL;
+static SEL g_orig_new_icb = NULL;
 static SEL g_orig_mfx_supports = NULL;
 static SEL g_orig_mfx_new_scaler = NULL;
 
@@ -409,7 +418,13 @@ static MTLCompileOptions *maybe_sanitize_options(id dev, MTLCompileOptions *opti
 	M3CDeviceKind kind = M3C_DEVICE_OTHER;
 	if (!is_legacy_mac1_device(dev, &kind)) return options;
 
-	BOOL clampLang = ((unsigned long)options.languageVersion > kM3CLanguageVersion3_1);
+	SEL langGet = @selector(languageVersion);
+	SEL langSet = @selector(setLanguageVersion:);
+	BOOL clampLang = NO;
+	if ([options respondsToSelector:langGet] && [options respondsToSelector:langSet]) {
+		if (((unsigned long (*)(id, SEL))objc_msgSend)(options, langGet) > kM3CLanguageVersion3_1)
+			clampLang = YES;
+	}
 	BOOL clearMaxTG = NO;
 	SEL mtgGet = sel_registerName("maxTotalThreadsPerThreadgroup");
 	SEL mtgSet = sel_registerName("setMaxTotalThreadsPerThreadgroup:");
@@ -421,22 +436,36 @@ static MTLCompileOptions *maybe_sanitize_options(id dev, MTLCompileOptions *opti
 	SEL reqGet = sel_registerName("requiredThreadsPerThreadgroup");
 	SEL reqSet = sel_registerName("setRequiredThreadsPerThreadgroup:");
 	if ([options respondsToSelector:reqGet] && [options respondsToSelector:reqSet]) {
+#if defined(__x86_64__)
 		MTLSize rtg = ((MTLSize (*)(id, SEL))objc_msgSend_stret)(options, reqGet);
+#else
+		MTLSize rtg = ((MTLSize (*)(id, SEL))objc_msgSend)(options, reqGet);
+#endif
 		if (rtg.width != 0 || rtg.height != 0 || rtg.depth != 0)
 			clearReqTG = YES;
 	}
 
 	if (!clampLang && !clearMaxTG && !clearReqTG) return options;
+	if (![options respondsToSelector:@selector(copyWithZone:)]) return options;
 
 	MTLCompileOptions *copy = [options copy];
 	if (!copy) return options;
-	if (clampLang) copy.languageVersion = (MTLLanguageVersion)kM3CLanguageVersion3_1;
-	if (clearMaxTG) ((void (*)(id, SEL, NSUInteger))objc_msgSend)(copy, mtgSet, 0);
-	if (clearReqTG) {
+	if (clampLang && [copy respondsToSelector:langSet]) {
+		((void (*)(id, SEL, MTLLanguageVersion))objc_msgSend)(copy, langSet, (MTLLanguageVersion)kM3CLanguageVersion3_1);
+	}
+	if (clearMaxTG && [copy respondsToSelector:mtgSet]) {
+		((void (*)(id, SEL, NSUInteger))objc_msgSend)(copy, mtgSet, 0);
+	}
+	if (clearReqTG && [copy respondsToSelector:reqSet]) {
 		MTLSize zero = { 0, 0, 0 };
 		((void (*)(id, SEL, MTLSize))objc_msgSend)(copy, reqSet, zero);
 	}
-	atomic_fetch_add_explicit(&g_options_sanitized, 1, memory_order_relaxed);
+	uint64_t n = atomic_fetch_add_explicit(&g_options_sanitized, 1, memory_order_relaxed) + 1;
+	if (cfg_has(kCfgDebugLogging) && m3c_should_log_milestone(n)) {
+		fprintf(stderr, "[Metal3Compat] sanitizeOptions #%llu device=%s clampLang=%d clearMaxTG=%d clearReqTG=%d\n",
+		        (unsigned long long)n, object_getClassName(dev),
+		        clampLang ? 1 : 0, clearMaxTG ? 1 : 0, clearReqTG ? 1 : 0);
+	}
 	return copy;
 }
 
@@ -460,13 +489,62 @@ static void m3c_new_library_async(id self, SEL _cmd, NSString *source, MTLCompil
 // MTLIOCommandQueue / MTLIOFileHandle fallback hooks
 // ============================================================================
 
-// Ensure MTLIOFileHandle and MTLIOCommandQueue always come from the same
-// implementation (native or software) even when a file handle is opened first.
+static uint64_t device_io_key(id dev) {
+	if (!dev) return 0;
+	SEL regSel = @selector(registryID);
+	if ([dev respondsToSelector:regSel]) {
+		uint64_t rid = ((uint64_t (*)(id, SEL))objc_msgSend)(dev, regSel);
+		if (rid != 0) return rid;
+	}
+	return (uint64_t)(uintptr_t)dev;
+}
+
+static int get_device_io_state(id dev) {
+	const uint64_t key = device_io_key(dev);
+	if (key == 0) return kNativeIOUnknown;
+	int st = kNativeIOUnknown;
+	pthread_mutex_lock(&g_lock);
+	for (size_t i = 0; i < g_device_io_cache_count; ++i) {
+		if (g_device_io_cache[i].key == key) {
+			st = g_device_io_cache[i].state;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_lock);
+	return st;
+}
+
+static void set_device_io_state(id dev, int state) {
+	const uint64_t key = device_io_key(dev);
+	if (key == 0) return;
+	pthread_mutex_lock(&g_lock);
+	for (size_t i = 0; i < g_device_io_cache_count; ++i) {
+		if (g_device_io_cache[i].key == key) {
+			g_device_io_cache[i].state = state;
+			pthread_mutex_unlock(&g_lock);
+			return;
+		}
+	}
+	if (g_device_io_cache_count < kM3CDeviceIOCacheSize) {
+		g_device_io_cache[g_device_io_cache_count].key = key;
+		g_device_io_cache[g_device_io_cache_count].state = state;
+		++g_device_io_cache_count;
+	} else {
+		memmove(&g_device_io_cache[0], &g_device_io_cache[1],
+		        (kM3CDeviceIOCacheSize - 1) * sizeof(g_device_io_cache[0]));
+		g_device_io_cache[kM3CDeviceIOCacheSize - 1].key = key;
+		g_device_io_cache[kM3CDeviceIOCacheSize - 1].state = state;
+	}
+	pthread_mutex_unlock(&g_lock);
+}
+
+// Keep MTLIOFileHandle and MTLIOCommandQueue paired per device so heterogeneous
+// GPUs (e.g., legacy Mac1 + native Mac2) never cross-contaminate native vs SW IO.
 static bool should_use_sw_io_for_handle(id dev) {
 	if (cfg_has(kCfgForceSwIO)) return true;
 	if (!cfg_has(kCfgEnableSwIO)) return false;
 
-	int st = atomic_load_explicit(&g_native_io_state, memory_order_acquire);
+	const int st = get_device_io_state(dev);
 	if (st == kNativeIOUseSW) return true;
 	if (st == kNativeIOAvailable) return false;
 
@@ -476,8 +554,8 @@ static bool should_use_sw_io_for_handle(id dev) {
 		MTLIOCommandQueueDescriptor *probeDesc = [MTLIOCommandQueueDescriptor new];
 		NSError *probeErr = nil;
 		id probeQ = ((Fn)objc_msgSend)(dev, g_orig_new_io_queue, probeDesc, &probeErr);
-		int resolved = probeQ ? kNativeIOAvailable : kNativeIOUseSW;
-		atomic_store_explicit(&g_native_io_state, resolved, memory_order_release);
+		const int resolved = probeQ ? kNativeIOAvailable : kNativeIOUseSW;
+		set_device_io_state(dev, resolved);
 		return resolved == kNativeIOUseSW;
 	}
 	return false;
@@ -492,14 +570,14 @@ static NS_RETURNS_RETAINED id<MTLIOCommandQueue> m3c_new_io_queue(id self, SEL _
 		NSError *nativeErr = nil;
 		id native = ((Fn)objc_msgSend)(self, g_orig_new_io_queue, desc, &nativeErr);
 		if (native) {
-			atomic_store_explicit(&g_native_io_state, kNativeIOAvailable, memory_order_release);
+			set_device_io_state(self, kNativeIOAvailable);
 			return native;
 		}
 		if (!enableSw) {
 			if (error) *error = nativeErr;
 			return nil;
 		}
-		atomic_store_explicit(&g_native_io_state, kNativeIOUseSW, memory_order_release);
+		set_device_io_state(self, kNativeIOUseSW);
 	}
 	if (!enableSw && !forceSw) return nil;
 	id<MTLIOCommandQueue> sw = [[M3CIOCommandQueue alloc] initWithDevice:self descriptor:desc error:error];
@@ -559,6 +637,49 @@ static NS_RETURNS_RETAINED id<MTLIOFileHandle> m3c_new_io_handle(id self, SEL _c
 static NS_RETURNS_RETAINED id<MTLIOFileHandle> m3c_new_io_handle_comp(id self, SEL _cmd, NSURL *url, MTLIOCompressionMethod method, NSError *__autoreleasing *error) {
 	(void)_cmd;
 	return m3c_new_io_file_comp_common(self, g_orig_new_io_handle_comp, url, method, error);
+}
+
+// ============================================================================
+// Defensive Indirect Command Buffer (ICB) guard for promoted Mac1 devices
+// ============================================================================
+
+static NS_RETURNS_RETAINED id<MTLIndirectCommandBuffer> m3c_new_icb(
+	id self,
+	SEL _cmd,
+	MTLIndirectCommandBufferDescriptor *desc,
+	NSUInteger maxCount,
+	MTLResourceOptions options
+) {
+	(void)_cmd;
+	if (!g_orig_new_icb || ![self respondsToSelector:g_orig_new_icb]) return nil;
+	typedef NS_RETURNS_RETAINED id (*Fn)(id, SEL, id, NSUInteger, MTLResourceOptions);
+	if (is_legacy_mac1_device(self, NULL)) {
+		// MTLIOAccelDevice forwards newIndirectCommandBufferWithDescriptor:maxCommandCount:options:
+		// to internal selector newIndirectCommandBufferWithDescriptor:maxCount:options:, which
+		// legacy 3802 Mac1 drivers (e.g., NVMTLDevice) do not implement. Guard legacy Mac1 devices
+		// only, leaving native Mac2 Intel (MTLIGAccelDevice) and other GPUs untouched.
+		SEL internalSel = sel_registerName("newIndirectCommandBufferWithDescriptor:maxCount:options:");
+		if (![self respondsToSelector:internalSel]) {
+			uint64_t n = atomic_fetch_add_explicit(&g_icb_guarded, 1, memory_order_relaxed) + 1;
+			if (cfg_has(kCfgDebugLogging) && m3c_should_log_milestone(n)) {
+				fprintf(stderr, "[Metal3Compat] guardICB #%llu device=%s (missing maxCount: selector)\n",
+				        (unsigned long long)n, object_getClassName(self));
+			}
+			return nil;
+		}
+		@try {
+			return ((Fn)objc_msgSend)(self, g_orig_new_icb, desc, maxCount, options);
+		} @catch (NSException *ex) {
+			uint64_t n = atomic_fetch_add_explicit(&g_icb_guarded, 1, memory_order_relaxed) + 1;
+			if (cfg_has(kCfgDebugLogging) && m3c_should_log_milestone(n)) {
+				fprintf(stderr, "[Metal3Compat] guardICB #%llu device=%s caught=%s\n",
+				        (unsigned long long)n, object_getClassName(self),
+				        ex.name ? ex.name.UTF8String : "(unknown)");
+			}
+			return nil;
+		}
+	}
+	return ((Fn)objc_msgSend)(self, g_orig_new_icb, desc, maxCount, options);
 }
 
 // ============================================================================
@@ -720,6 +841,7 @@ bool m3c_install_with_config(const M3CConfig *cfg) {
 
 	pthread_mutex_lock(&g_lock);
 	atomic_store_explicit(&g_cfg_bits, pack_config_bits(cfg), memory_order_release);
+	g_device_io_cache_count = 0;
 
 	if (!g_orig_new_lib_sync)        g_orig_new_lib_sync        = sel_registerName("_m3c_orig_newLibraryWithSource:options:error:");
 	if (!g_orig_new_lib_async)       g_orig_new_lib_async       = sel_registerName("_m3c_orig_newLibraryWithSource:options:completionHandler:");
@@ -728,6 +850,7 @@ bool m3c_install_with_config(const M3CConfig *cfg) {
 	if (!g_orig_new_io_file_comp)    g_orig_new_io_file_comp    = sel_registerName("_m3c_orig_newIOFileHandleWithURL:compressionMethod:error:");
 	if (!g_orig_new_io_handle)       g_orig_new_io_handle       = sel_registerName("_m3c_orig_newIOHandleWithURL:error:");
 	if (!g_orig_new_io_handle_comp)  g_orig_new_io_handle_comp  = sel_registerName("_m3c_orig_newIOHandleWithURL:compressionMethod:error:");
+	if (!g_orig_new_icb)             g_orig_new_icb             = sel_registerName("_m3c_orig_newIndirectCommandBufferWithDescriptor:maxCommandCount:options:");
 	if (!g_orig_mfx_supports)        g_orig_mfx_supports        = sel_registerName("_m3c_orig_supportsDevice:");
 	if (!g_orig_mfx_new_scaler)      g_orig_mfx_new_scaler      = sel_registerName("_m3c_orig_newSpatialScalerWithDevice:");
 
@@ -745,6 +868,7 @@ bool m3c_install_with_config(const M3CConfig *cfg) {
 		(void)swizzle_method(ioDev, @selector(newIOFileHandleWithURL:compressionMethod:error:), g_orig_new_io_file_comp, (IMP)m3c_new_io_file_comp, "@@:@q^@");
 		(void)swizzle_method(ioDev, sel_registerName("newIOHandleWithURL:error:"), g_orig_new_io_handle, (IMP)m3c_new_io_handle, "@@:@^@");
 		(void)swizzle_method(ioDev, sel_registerName("newIOHandleWithURL:compressionMethod:error:"), g_orig_new_io_handle_comp, (IMP)m3c_new_io_handle_comp, "@@:@q^@");
+		(void)swizzle_method(ioDev, @selector(newIndirectCommandBufferWithDescriptor:maxCommandCount:options:), g_orig_new_icb, (IMP)m3c_new_icb, "@@:@QQ");
 
 		install_compile_options_backfills();
 		hook_late_classes_locked();
